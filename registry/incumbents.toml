@@ -2187,3 +2187,11 @@ commands = []
 id = "antigen"
 name = "Antigen"
 commands = []
+
+[[incumbent]]
+id = "adguard"
+name = "AdGuard"
+maker = "AdGuard"
+aliases = ["AdGuard for Windows", "AdGuard for Mac"]
+commands = []
+apps = ["AdGuard"]
