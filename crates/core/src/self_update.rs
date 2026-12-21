@@ -33,6 +33,36 @@ pub fn available<'a>(index: &'a Index, current: &str) -> Option<&'a Release> {
         .filter(|r| version::is_newer(&r.version, current))
 }
 
+/// The cask `brew upgrade` reads. The tap takes it up some time after a
+/// release, so Homebrew can be several versions behind the index.
+const CASK_FILE: &str = "https://raw.githubusercontent.com/rustyardorg/homebrew-tap/main/Casks/rustyard.rb";
+
+/// The newest Rustyard Homebrew can install, when it is newer than `current`.
+pub fn in_homebrew(current: &str) -> Option<Release> {
+    let found = cask_version(&net::get_text(CASK_FILE).ok()?)?;
+    version::is_newer(&found, current).then(|| Release {
+        version: found,
+        assets: Vec::new(),
+    })
+}
+
+fn cask_version(cask: &str) -> Option<String> {
+    cask.lines()
+        .find_map(|l| l.trim().strip_prefix("version \"")?.strip_suffix('"'))
+        .map(str::to_string)
+}
+
+/// The release this copy can update to now: for a Homebrew copy, what the
+/// tap has, which may be older than the index's.
+pub fn offered(index: &Index, current: &str, managed: Option<&Managed>) -> Option<Release> {
+    let latest = available(index, current)?;
+    if managed.is_some_and(Managed::by_homebrew) {
+        in_homebrew(current)
+    } else {
+        Some(latest.clone())
+    }
+}
+
 /// Homebrew starts it through a link, which an update must not replace.
 pub fn this_program() -> Option<PathBuf> {
     // After an update Linux answers with the old file's new name.
@@ -93,6 +123,10 @@ impl Managed {
             command: Some(manager.command_text(Task::Update, package)),
             ..Managed::says(advice)
         }
+    }
+
+    pub fn by_homebrew(&self) -> bool {
+        matches!(self.package, Some((Manager::HomebrewCask, _)))
     }
 
     pub fn sentence(&self) -> String {
@@ -187,13 +221,18 @@ pub fn managed_elsewhere(exe: &Path) -> Option<Managed> {
 fn update_through(
     manager: Manager,
     package: &str,
-    release: &Release,
     exe: &Path,
     paths: &Paths,
     interactive: bool,
     progress: &mut dyn FnMut(Progress),
-) -> Result<()> {
-    let cmd = manager.command(Task::Update, package)?;
+) -> Result<String> {
+    let before = running_version(exe);
+    let mut cmd = manager.command(Task::Update, package)?;
+    if matches!(manager, Manager::Homebrew | Manager::HomebrewCask) {
+        // Homebrew refreshes its taps only once a day on its own, so it would
+        // miss a cask the tap took up since.
+        cmd.env.push(("HOMEBREW_AUTO_UPDATE_SECS".into(), "0".into()));
+    }
     progress(Progress::Run(cmd.display()));
     if interactive {
         cmd.run(true)?;
@@ -202,14 +241,14 @@ fn update_through(
         let askpass = console::askpass(&paths.cache)?;
         cmd.run_watched(askpass.as_deref(), &mut |out| progress(Progress::Output(out)))?;
     }
-    if running_version(exe).is_none_or(|v| v != version::display(&release.version)) {
-        bail!(
-            "{} does not have Rustyard {} yet. Try again later.",
-            manager.label(),
-            version::display(&release.version)
-        );
+    match running_version(exe) {
+        Some(now) if is_upgrade(before.as_deref(), &now) => Ok(now),
+        _ => bail!("{} has no newer Rustyard yet. Try again later.", manager.label()),
     }
-    Ok(())
+}
+
+fn is_upgrade(before: Option<&str>, now: &str) -> bool {
+    before.is_none_or(|b| version::is_newer(now, b))
 }
 
 fn running_version(exe: &Path) -> Option<String> {
@@ -308,7 +347,8 @@ fn is_app_bundle(asset: &Asset) -> bool {
 
 /// The running program carries on as the old version until it is started
 /// again. `interactive`: a package manager shares the terminal; otherwise what
-/// it prints comes as [`Progress::Output`].
+/// it prints comes as [`Progress::Output`]. Returns the version now in place,
+/// which a package manager may have kept below `release`.
 pub fn update(
     release: &Release,
     platform: Platform,
@@ -316,12 +356,12 @@ pub fn update(
     paths: &Paths,
     interactive: bool,
     progress: &mut dyn FnMut(Progress),
-) -> Result<()> {
+) -> Result<String> {
     match managed_elsewhere(exe) {
         Some(Managed {
             package: Some((manager, package)),
             ..
-        }) => return update_through(manager, package, release, exe, paths, interactive, progress),
+        }) => return update_through(manager, package, exe, paths, interactive, progress),
         Some(m) => bail!("{}", m.sentence()),
         None => {}
     }
@@ -368,7 +408,8 @@ pub fn update(
     install::make_executable(&new)?;
     check_runs(&new, &release.version)?;
     progress(Progress::Install);
-    swap(&new, exe)
+    swap(&new, exe)?;
+    Ok(version::display(&release.version).to_string())
 }
 
 #[cfg(test)]
@@ -398,6 +439,34 @@ mod tests {
         assert!(available(&index, "0.5.0").is_none());
         index.rustyard = None;
         assert!(available(&index, "0.0.1").is_none());
+    }
+
+    #[test]
+    fn reads_the_version_homebrew_installs() {
+        let cask =
+            "cask \"rustyard\" do\n  version \"0.42.17\"\n  sha256 \"ab\"\n\n  url \"https://x/v#{version}.zip\"\n";
+        assert_eq!(cask_version(cask).as_deref(), Some("0.42.17"));
+        assert_eq!(cask_version("cask \"rustyard\" do\nend\n"), None);
+    }
+
+    #[test]
+    fn any_newer_version_from_homebrew_counts() {
+        assert!(is_upgrade(Some("0.41.0"), "0.42.17"));
+        assert!(is_upgrade(None, "0.42.17"));
+        assert!(!is_upgrade(Some("0.42.17"), "0.42.17"));
+        assert!(!is_upgrade(Some("0.42.17"), "0.41.0"));
+    }
+
+    #[test]
+    fn copies_not_from_homebrew_get_the_index_release() {
+        let mut index = Index::parse(bundled().as_bytes()).unwrap();
+        index.rustyard = Some(release("v9.0.0", "https://example.com/a.zip"));
+        let cargo = managed_elsewhere(Path::new("/home/a/.cargo/bin/rustyard"));
+        assert!(!cargo.as_ref().unwrap().by_homebrew());
+        for managed in [None, cargo.as_ref()] {
+            assert_eq!(offered(&index, "0.1.0", managed).unwrap().version, "v9.0.0");
+        }
+        assert!(offered(&index, "9.0.0", None).is_none());
     }
 
     #[test]

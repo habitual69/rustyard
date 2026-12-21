@@ -138,6 +138,16 @@ impl Rustyard {
         )
     }
 
+    /// Homebrew installs only what its tap has, which follows a release
+    /// some time later.
+    fn ask_homebrew(&self) -> Task<Message> {
+        let by_homebrew = self.own_managed().is_some_and(self_update::Managed::by_homebrew);
+        if !by_homebrew || self_update::available(&self.index, VERSION).is_none() {
+            return Task::none();
+        }
+        work(|| self_update::in_homebrew(VERSION), Message::InHomebrew)
+    }
+
     pub(super) fn auto_update_all(&mut self) -> Task<Message> {
         let own = if self.config.auto_update.contains(self_update::ID) && self.own_managed().is_none() {
             self.update_self()
@@ -541,14 +551,16 @@ impl Rustyard {
                         self.sync_status = "updated".into();
                         self.auto_updated = true;
                         let open = self.detail.clone().map_or_else(Task::none, |id| self.plan(id));
-                        return Task::batch([self.load_icons(), self.auto_update_all(), open]);
+                        return Task::batch([self.load_icons(), self.auto_update_all(), open, self.ask_homebrew()]);
                     }
                     Ok(None) => {
                         self.sync_status = "up to date".into();
+                        let tap = self.ask_homebrew();
                         if !self.auto_updated {
                             self.auto_updated = true;
-                            return self.auto_update_all();
+                            return Task::batch([self.auto_update_all(), tap]);
                         }
+                        return tap;
                     }
                     Err(_) => self.sync_status = "offline, using cached".into(),
                 }
@@ -632,7 +644,9 @@ impl Rustyard {
                     run.open = !run.open;
                 }
             }
+            Message::InHomebrew(r) => self.in_homebrew = r,
             Message::SelfUpdated(r) => {
+                let r = r.map(drop);
                 if let Some(run) = &mut self.own_run {
                     run.end(r.clone());
                 }

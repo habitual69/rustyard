@@ -249,21 +249,30 @@ fn progress(p: Progress) {
     }
 }
 
+/// The newer Rustyard this copy can get now.
+fn own_offer(ctx: &Ctx) -> Option<self_update::Release> {
+    let managed = self_update::this_program().and_then(|exe| self_update::managed_elsewhere(&exe));
+    self_update::offered(&ctx.index, VERSION, managed.as_ref())
+}
+
 fn update_self(ctx: &Ctx, yes: bool) -> Result<()> {
-    let Some(release) = self_update::available(&ctx.index, VERSION) else {
-        println!("Rustyard {VERSION} is the newest version.");
+    let Some(release) = own_offer(ctx) else {
+        if self_update::available(&ctx.index, VERSION).is_some() {
+            println!("Rustyard {VERSION} is the newest version Homebrew has.");
+        } else {
+            println!("Rustyard {VERSION} is the newest version.");
+        }
         return Ok(());
     };
-    let new = version::display(&release.version);
-    println!("Rustyard {VERSION} → {new}");
+    println!("Rustyard {VERSION} → {}", version::display(&release.version));
     if !confirm("Update Rustyard?", yes) {
         return Ok(());
     }
     let Some(exe) = self_update::this_program() else {
         bail!("cannot find where Rustyard is installed");
     };
-    self_update::update(release, ctx.host.platform, &exe, &ctx.paths, true, &mut progress)?;
-    println!("Rustyard updated to {new}.");
+    let now = self_update::update(&release, ctx.host.platform, &exe, &ctx.paths, true, &mut progress)?;
+    println!("Rustyard updated to {now}.");
     Ok(())
 }
 
@@ -615,8 +624,7 @@ pub fn run(cmd: Command) -> Result<()> {
                     Err(e) => eprintln!("{}: {e}", u.name),
                 }
             }
-            if ctx.config.auto_update.contains(self_update::ID) && self_update::available(&ctx.index, VERSION).is_some()
-            {
+            if ctx.config.auto_update.contains(self_update::ID) && own_offer(&ctx).is_some() {
                 update_self(&ctx, true)?;
             }
         }
@@ -625,7 +633,6 @@ pub fn run(cmd: Command) -> Result<()> {
             if app.as_deref() == Some(self_update::ID) {
                 return update_self(&ctx, yes);
             }
-            let own = self_update::available(&ctx.index, VERSION).map(|r| version::display(&r.version));
             let installed = receipts::load_all(&ctx.paths);
             let updates = install::updates(&ctx.index, &installed);
             let packaged = installed.iter().any(|r| matches!(r.method, Method::Package { .. }));
@@ -645,8 +652,12 @@ pub fn run(cmd: Command) -> Result<()> {
                 }
                 (None, true) => updates,
                 (None, false) => {
-                    if let Some(new) = own {
-                        println!("Rustyard {VERSION} → {new}. Run `rustyard update rustyard`.");
+                    let own = own_offer(&ctx);
+                    if let Some(new) = &own {
+                        println!(
+                            "Rustyard {VERSION} → {}. Run `rustyard update rustyard`.",
+                            version::display(&new.version)
+                        );
                     }
                     if updates.is_empty() && own.is_none() {
                         println!("Everything is up to date.");

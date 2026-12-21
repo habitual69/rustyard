@@ -177,7 +177,8 @@ enum Message {
     UpdateSelf,
     /// What the update of Rustyard is doing; `None` as time passes.
     OwnProgress(Option<install::Progress>),
-    SelfUpdated(Result<(), String>),
+    SelfUpdated(Result<String, String>),
+    InHomebrew(Option<self_update::Release>),
     ToggleOwnLog,
     Restart,
     StartMenuDone(Result<Own, String>),
@@ -235,6 +236,9 @@ struct Rustyard {
     /// What updates this copy when something else put it here. Looked up
     /// once: it reads the disk.
     managed: Option<self_update::Managed>,
+    /// What the Homebrew tap has, for a copy Homebrew put here, since the
+    /// last check.
+    in_homebrew: Option<self_update::Release>,
     /// Logos by URL, shared by the apps that use the same one. `None` while
     /// loading or when it could not be loaded, so neither asks again.
     icons: HashMap<String, Option<img::Handle>>,
@@ -626,6 +630,7 @@ impl Rustyard {
             own_run: None,
             exe,
             managed,
+            in_homebrew: None,
             paths,
             config,
             host,
@@ -798,7 +803,12 @@ impl Rustyard {
 
     /// The newer Rustyard, until it is in place.
     fn own_release(&self) -> Option<&self_update::Release> {
-        self_update::available(&self.index, VERSION).filter(|_| self.own_update != OwnUpdate::Done)
+        let latest = self_update::available(&self.index, VERSION).filter(|_| self.own_update != OwnUpdate::Done)?;
+        if self.own_managed().is_some_and(self_update::Managed::by_homebrew) {
+            self.in_homebrew.as_ref()
+        } else {
+            Some(latest)
+        }
     }
 
     fn own_managed(&self) -> Option<&self_update::Managed> {
@@ -955,6 +965,23 @@ mod tests {
         // Asking for a check does try them again, such as after a failure.
         let _ = app.update(Message::Sync);
         assert!(!app.auto_updated);
+    }
+
+    #[test]
+    fn a_homebrew_copy_is_offered_only_what_the_tap_has() {
+        let mut app = opened();
+        app.managed = self_update::managed_elsewhere(std::path::Path::new("/home/a/.cargo/bin/rustyard"));
+        app.managed.as_mut().unwrap().package = Some((Manager::HomebrewCask, "rustyardorg/tap/rustyard"));
+        let release = |v: &str| self_update::Release {
+            version: v.into(),
+            assets: Vec::new(),
+        };
+        Arc::make_mut(&mut app.index).rustyard = Some(release("v999.0.2"));
+        assert!(app.own_release().is_none(), "nothing until the tap is read");
+        let _ = app.update(Message::InHomebrew(Some(release("999.0.1"))));
+        assert_eq!(app.own_release().unwrap().version, "999.0.1");
+        let _ = app.update(Message::InHomebrew(None));
+        assert!(app.own_release().is_none());
     }
 
     #[test]
