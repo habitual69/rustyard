@@ -1,5 +1,5 @@
 use super::*;
-use iced::widget::{Row, column, responsive};
+use iced::widget::{Row, center, column, responsive};
 use pixels::Ink;
 use rustyard_core::compat::Outcome;
 use rustyard_core::features::{Claim, State};
@@ -8,7 +8,6 @@ use std::cell::RefCell;
 use std::hash::Hash;
 use std::thread::LocalKey;
 
-/// A button of an app's page, as wide as its label.
 fn wide<'a>(label: impl text::IntoFragment<'a>, style: ButtonStyle) -> iced::widget::Button<'a, Message> {
     button(
         text(label)
@@ -22,21 +21,14 @@ fn wide<'a>(label: impl text::IntoFragment<'a>, style: ButtonStyle) -> iced::wid
     .style(style)
 }
 
-/// A card of the catalog has room for two lines of description; the name,
-/// what it replaces and how closely get a line each.
 const CARD_HEIGHT: f32 = 302.0;
 const CARD_MIN: f32 = 280.0;
 const GAP: f32 = 18.0;
-/// The size of the name on a card.
 const HEADING_SIZE: f32 = 21.0;
-/// The size of the "for X." line on every card: the largest that shows nearly
-/// every program's name whole.
 const FOR_SIZE: f32 = 17.0;
 const HEADING_LINE: f32 = 1.2;
-/// How much of its category's colour shows along the top of a card.
 const CARD_ART: f32 = 0.46;
 
-/// `s` cut to `n` characters, with an ellipsis where it was cut.
 pub(super) fn clip(s: &str, n: usize) -> String {
     if s.chars().count() <= n {
         return s.to_string();
@@ -65,7 +57,6 @@ fn remember<K: Eq + Hash, V>(texts: &'static LocalKey<RefCell<HashMap<K, V>>>, k
     });
 }
 
-/// How wide `s` is drawn as a heading of a card, on one line.
 fn heading_width(s: &str) -> f32 {
     if let Some(width) = HEADING_WIDTHS.with_borrow(|texts| texts.get(s).copied()) {
         return width;
@@ -91,8 +82,6 @@ fn measure_heading(s: &str) -> f32 {
     .min_width()
 }
 
-/// `s` as a heading of a card, cut with an ellipsis where it is wider than
-/// `room`.
 fn fit_line(s: &str, room: f32) -> String {
     let whole = heading_width(s);
     if whole <= room {
@@ -100,7 +89,6 @@ fn fit_line(s: &str, room: f32) -> String {
     }
     let fits = |n: usize| heading_width(&clip(s, n)) <= room;
     let most = s.chars().count().saturating_sub(1);
-    // Guess from the average letter, then step to the exact length.
     let mut n = ((most as f32 * room / whole) as usize).clamp(1, most.max(1));
     while n > 1 && !fits(n) {
         n -= 1;
@@ -111,8 +99,6 @@ fn fit_line(s: &str, room: f32) -> String {
     clip(s, n)
 }
 
-/// `s` on as many whole lines as `room` holds, cut with an ellipsis where it
-/// needs more. Line breaks in it count as spaces.
 fn fit_lines(s: &str, size: f32, line_height: text::LineHeight, room: iced::Size) -> String {
     let high = line_height.to_absolute(size.into()).0;
     let key = (s.to_string(), [size, high, room.width, room.height].map(f32::to_bits));
@@ -140,7 +126,6 @@ fn cut_to_lines(s: &str, size: f32, line_height: text::LineHeight, room: iced::S
         })
     };
     let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    // A line that only rounding makes higher than the room still fits.
     let most = (room.height / line_height.to_absolute(size.into()).0 + 0.01) as usize;
     let Some(last) = most.checked_sub(1) else {
         return String::new();
@@ -150,9 +135,7 @@ fn cut_to_lines(s: &str, size: f32, line_height: text::LineHeight, room: iced::S
     let (Some(line), Some(_)) = (lines.next(), lines.next()) else {
         return s;
     };
-    // Where its letters end, from the last back: a letter made of
-    // several characters is never split. A line read from the right has them
-    // in the order they are drawn, so they are sorted.
+    // EXTERNAL: cosmic-text lists the glyphs of a right-to-left line in the order drawn, not in the order of the text.
     let mut ends: Vec<usize> = line.glyphs.iter().map(|g| g.end).collect();
     ends.sort_unstable_by(|a, b| b.cmp(a));
     ends.into_iter()
@@ -181,7 +164,6 @@ fn tallest<'a>(texts: impl Iterator<Item = &'a str>, size: f32, line_height: f32
         .fold(0.0, f32::max)
 }
 
-/// What an app is, on as many whole lines as there is room for.
 pub(super) fn description<'a>(s: &'a str, size: f32, line_height: text::LineHeight) -> Element<'a, Message> {
     responsive(move |room| {
         muted(fit_lines(s, size, line_height, room))
@@ -193,19 +175,15 @@ pub(super) fn description<'a>(s: &'a str, size: f32, line_height: text::LineHeig
     .into()
 }
 
-/// The line of a card on the programs `old` it is for, cut with an ellipsis
-/// where `room` cannot hold it.
 fn for_line(old: &str, room: f32) -> String {
     fit_line(&format!("for {old}."), room * HEADING_SIZE / FOR_SIZE)
 }
 
-/// How many cards fit across a page `page` wide, and how wide each is.
 fn columns(page: f32) -> (usize, f32) {
     let cols = (((page + GAP) / (CARD_MIN + GAP)) as usize).clamp(1, 3);
     (cols, (page - GAP * (cols - 1) as f32) / cols as f32)
 }
 
-/// The pixel top of an app's card in its category's colour.
 fn card_art(app: &App) -> pixels::Pixels {
     pixels::dissolve(Ink::for_category(app.manifest.category.as_deref()), seed(app.id()))
         .cell(6.0)
@@ -214,8 +192,6 @@ fn card_art(app: &App) -> pixels::Pixels {
         .strength(CARD_ART)
 }
 
-/// Cards in rows of `cols`, the last row filled out so every card keeps
-/// its width.
 pub(super) fn grid<'a>(cards: Vec<Element<'a, Message>>, cols: usize) -> Element<'a, Message> {
     let mut out = column![].spacing(GAP);
     let mut cards = cards.into_iter().peekable();
@@ -232,7 +208,6 @@ pub(super) fn grid<'a>(cards: Vec<Element<'a, Message>>, cols: usize) -> Element
 const CALLOUT_SIZE: f32 = 14.5;
 const CALLOUT_LINE: f32 = 1.45;
 
-/// "Drop-in" or "Similar" in an outlined box, as on a card of the website.
 fn fit_box<'a>(rel: Relation) -> Element<'a, Message> {
     container(fit(rel))
         .height(26)
@@ -242,7 +217,6 @@ fn fit_box<'a>(rel: Relation) -> Element<'a, Message> {
         .into()
 }
 
-/// A heading of a card, on one line.
 fn card_heading<'a>(s: String, faint: bool) -> text::Text<'a> {
     text(s)
         .size(HEADING_SIZE)
@@ -254,17 +228,12 @@ fn card_heading<'a>(s: String, faint: bool) -> text::Text<'a> {
         })
 }
 
-/// The programs `old` a card is for, on a `line` of that width, and under it
-/// how closely it replaces them.
 fn for_rows<'a>(old: &str, rel: Relation, line: f32) -> Element<'a, Message> {
     column![card_heading(for_line(old, line), true).size(FOR_SIZE), fit_box(rel)]
         .spacing(8)
         .into()
 }
 
-/// What a card `width` wide says: its `logo` and the marks on the app with
-/// the `notes` on the features asked for, each as shown and whole, the name,
-/// what it is for, the description and the `meta` row.
 fn card_body<'a>(
     app: &'a App,
     old: &str,
@@ -275,7 +244,6 @@ fn card_body<'a>(
     notes: Vec<(String, String)>,
 ) -> Element<'a, Message> {
     let line = width - 44.0;
-    // About how many characters of the name fit.
     let big = (line / 12.2) as usize;
 
     let mut marks = column![].spacing(6).align_x(Alignment::End);
@@ -323,8 +291,6 @@ fn card_body<'a>(
 
 const SHOP_NAME_SIZE: f32 = 16.0;
 
-/// The name of an app on a compact card, cut with an ellipsis where the card
-/// is too narrow for it.
 fn shop_name(name: &str) -> Element<'_, Message> {
     container(responsive(move |room| {
         text(fit_line(name, room.width * HEADING_SIZE / SHOP_NAME_SIZE))
@@ -337,7 +303,6 @@ fn shop_name(name: &str) -> Element<'_, Message> {
     .into()
 }
 
-/// Two lines on what an app is, for a compact card.
 fn shop_about(app: &App) -> Element<'_, Message> {
     container(description(app.description(), 13.0, text::LineHeight::Relative(1.35)))
         .height(36)
@@ -351,8 +316,6 @@ fn notice_text<'a>(s: impl text::IntoFragment<'a>) -> text::Text<'a> {
     text(s).size(NOTICE_SIZE).line_height(NOTICE_LINE)
 }
 
-/// Something to know before installing an app. The box carries the tone; the
-/// words stay in the text colour, so they are easy to read.
 fn notice<'a>(content: impl Into<Element<'a, Message>>, tone: Tone) -> Element<'a, Message> {
     container(content)
         .padding([12, 18])
@@ -361,7 +324,6 @@ fn notice<'a>(content: impl Into<Element<'a, Message>>, tone: Tone) -> Element<'
         .into()
 }
 
-/// A fact about an app in a small box: its kind, its category.
 fn chip<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
     container(content).padding([2, 8]).style(style::chip).into()
 }
@@ -378,7 +340,6 @@ fn thousands(n: u64) -> String {
     out
 }
 
-/// A stable number for an app, so its art looks the same every time.
 pub(super) fn seed(id: &str) -> u32 {
     id.bytes()
         .fold(2_166_136_261u32, |h, b| (h ^ u32::from(b)).wrapping_mul(16_777_619))
@@ -393,7 +354,6 @@ fn filter_button<'a>(label: impl text::IntoFragment<'a>, active: bool, message: 
         .into()
 }
 
-/// What a search that finds nothing says.
 pub(super) fn nothing_found(query: &str) -> String {
     format!(
         "Nothing found for “{}”. Try what the software does, like “search” or “terminal”, or a program you use now.",
@@ -406,7 +366,6 @@ fn empty_search<'a>(query: &str) -> Element<'a, Message> {
 }
 
 impl Rustyard {
-    /// The single Install / Update / Open control for an application.
     pub(super) fn action<'a>(&'a self, app: &'a App) -> Element<'a, Message> {
         let id = app.id().to_string();
         if self.busy.contains_key(app.id()) {
@@ -432,21 +391,24 @@ impl Rustyard {
                 .size(12)
                 .into();
         }
-        small("Install", style::secondary)
+        small(self.install_word(&id), style::secondary)
             .width(84)
             .on_press(Message::Install(vec![id], Intent::Copy))
             .into()
     }
 
-    /// How many cards fit across the page, and how wide each is.
+    fn install_word(&self, id: &str) -> &'static str {
+        if self.unmanaged(id).is_some() {
+            "Manage"
+        } else {
+            "Install"
+        }
+    }
+
     pub(super) fn columns(&self) -> (usize, f32) {
         columns(self.page_width())
     }
 
-    /// An app as a card of the website's catalog: the pixel dissolve of its
-    /// category along the top, the logo, the name, what it is for and how
-    /// closely it replaces that, then its stars, its share of Rust and its
-    /// one action.
     pub(super) fn card<'a>(
         &'a self,
         app: &'a App,
@@ -494,8 +456,6 @@ impl Rustyard {
         .into()
     }
 
-    /// The app suggested for each program found here: its first alternative
-    /// that runs on this system.
     pub(super) fn suggested(&self) -> Vec<(&App, Listed<'_>)> {
         let os = self.host.platform.os;
         let fits = |app: &&App| app.manifest.kind == Kind::Application && app.supports(os);
@@ -511,9 +471,6 @@ impl Rustyard {
             .collect()
     }
 
-    /// One row per suggested app, however many of the tools here it is
-    /// suggested for (ripgrep for grep, ag and ack): those tools, how it
-    /// relates to them, and whether any comes with a caveat.
     pub(super) fn swap_rows(&self) -> Vec<(String, &App, Relation, bool)> {
         let mut apps: Vec<(&App, Vec<Listed>)> = Vec::new();
         for (app, listed) in self.suggested() {
@@ -532,27 +489,19 @@ impl Rustyard {
             .collect()
     }
 
-    /// The apps "Replace all" installs: plain direct replacements only.
     pub(super) fn replace_all(&self, rows: &[(String, &App, Relation, bool)]) -> Vec<String> {
         let todo = rows
             .iter()
-            // Partial ones, and those with a caveat, deserve a look one by one.
             .filter(|(_, a, rel, caveat)| *rel == Relation::Direct && !caveat && self.replaceable(a))
-            // A row covers what its app was suggested for; the names it takes
-            // over can belong to other programs.
             .filter(|(_, a, ..)| self.standing(a.id()) == (Relation::Direct, None))
             .map(|(_, a, ..)| a.id().to_string())
             .filter(|id| self.receipt(id).is_none() && !self.busy.contains_key(id.as_str()));
-        // eza and lsd both stand in for ls: the first keeps it, and the other
-        // is left for the user to replace or install on its own.
         takeover::one_owner(todo.map(|id| {
             let names = self.old_names(&id);
             (id, names)
         }))
     }
 
-    /// Featured swaps: what people replace most, each a shortcut to the
-    /// alternative's page, with the website's pixel dissolve along the top.
     pub(super) fn swaps(&self) -> Element<'_, Message> {
         let mut r = row![].spacing(12);
         for id in FEATURED {
@@ -598,7 +547,6 @@ impl Rustyard {
         r.into()
     }
 
-    /// Whether Discover lists `app` under the category picked.
     pub(super) fn in_category(&self, app: &App) -> bool {
         self.category
             .as_deref()
@@ -655,7 +603,6 @@ impl Rustyard {
             .into()
     }
 
-    /// The apps Discover features, each with its line.
     pub(super) fn featured_apps(&self) -> Vec<(&App, &'static str)> {
         [
             ("zed", "Code at the speed of thought."),
@@ -667,8 +614,6 @@ impl Rustyard {
         .collect()
     }
 
-    /// Install, Update or Open in the size of a page's main button, or how
-    /// far an install has come.
     fn main_action<'a>(&'a self, app: &'a App) -> Element<'a, Message> {
         let id = app.id().to_string();
         if self.busy.contains_key(app.id()) {
@@ -704,13 +649,12 @@ impl Rustyard {
                 .into();
         }
         big(
-            "Install".into(),
+            self.install_word(&id).into(),
             style::primary,
             Message::Install(vec![id], Intent::Copy),
         )
     }
 
-    /// An install under way, as a button filling up with its progress.
     pub(super) fn busy_button<'a>(&self, id: &str, width: f32, height: f32) -> Element<'a, Message> {
         let (share, label) = match self.progress.get(id) {
             Some(Progress::Download { done, total }) if *total > 0 => {
@@ -742,7 +686,6 @@ impl Rustyard {
         .into()
     }
 
-    /// The featured app at the top of Discover, changing every few seconds.
     fn featured_view(&self) -> Option<Element<'_, Message>> {
         let list = self.featured_apps();
         if list.is_empty() {
@@ -820,7 +763,6 @@ impl Rustyard {
                 container(dots).padding([4, 36]),
                 pixels::yard(3.0).sunk(40.0).corner(style::CARD_RADIUS - 1.0)
             ])
-            // Inside the edge, which the band would cover.
             .padding(1)
             .width(FILL)
             .clip(true)
@@ -829,7 +771,6 @@ impl Rustyard {
         )
     }
 
-    /// Up to four programs found here, each with its Rust version.
     fn found_shelf(&self) -> Option<Element<'_, Message>> {
         let rows = self.swap_rows();
         if rows.is_empty() {
@@ -883,7 +824,7 @@ impl Rustyard {
                         .on_press(Message::Install(vec![id.clone()], Intent::Replace))
                         .into()
                 } else {
-                    small("Install", style::secondary)
+                    small(self.install_word(&id), style::secondary)
                         .width(96)
                         .on_press(Message::Install(vec![id.clone()], Intent::Copy))
                         .into()
@@ -927,8 +868,6 @@ impl Rustyard {
         Some(column![head, grid(cards, cols)].spacing(14).into())
     }
 
-    /// An app on Discover in a compact card: its logo, name, two lines on
-    /// what it is, its stars and category, and its one action.
     fn shop_card<'a>(&'a self, app: &'a App) -> Element<'a, Message> {
         let theme = self.theme();
         let meta = rich_text![
@@ -963,7 +902,6 @@ impl Rustyard {
         .into()
     }
 
-    /// Applications for this system, most starred first.
     fn popular(&self) -> Vec<&App> {
         let os = self.host.platform.os;
         let mut apps: Vec<&App> = self
@@ -1010,7 +948,6 @@ impl Rustyard {
         grid(tiles, cols)
     }
 
-    /// A short ranked list in a card: number, logo, name, a fact, action.
     fn ranked<'a>(&'a self, title: &str, apps: Vec<&'a App>, fact: impl Fn(&App) -> String) -> Element<'a, Message> {
         let mut rows = column![].spacing(2);
         for (i, app) in apps.into_iter().enumerate() {
@@ -1044,7 +981,6 @@ impl Rustyard {
             .into()
     }
 
-    /// The front of the marketplace, or what a search found.
     pub(super) fn discover(&self) -> Element<'_, Message> {
         if !self.query.trim().is_empty() {
             return self.results();
@@ -1108,7 +1044,6 @@ impl Rustyard {
         col.into()
     }
 
-    /// The offer to install Rustyard itself, or add it to the Start menu.
     fn start_menu_ask(&self) -> Option<Element<'_, Message>> {
         let (words, yes, press) = if self.installable && !self.config.start_menu_answered {
             (
@@ -1163,7 +1098,6 @@ impl Rustyard {
         })
     }
 
-    /// What a search found, the closest first.
     fn results(&self) -> Element<'_, Message> {
         let os = self.host.platform.os;
         let filters = self.search_filters;
@@ -1238,10 +1172,6 @@ impl Rustyard {
         .into()
     }
 
-    /// How many apps the query finds with the features pressed, how many of
-    /// them the search filters keep, the first `limit` of those, and the apps
-    /// no claim speaks of. Searches only when the query, the features or the
-    /// index changed since the last frame.
     pub(super) fn found(&self, limit: usize) -> (usize, usize, Vec<(&App, Replaces)>, needs::Unknown) {
         let mut searched = self.searched.borrow_mut();
         let fresh = searched.as_ref().is_some_and(|s| {
@@ -1274,7 +1204,6 @@ impl Rustyard {
         }
         let searched = searched.as_ref().expect("searched just above");
         let hits = &searched.hits;
-        // Keep the cache independent of filter toggles and newly resolved install plans.
         let mut matching = hits
             .iter()
             .filter(|(at, _)| self.matches_search_filters(&self.index.apps[*at]));
@@ -1291,8 +1220,6 @@ impl Rustyard {
         (hits.len(), count, shown, searched.unknown)
     }
 
-    /// Whether the words of the search find any app, the features pressed
-    /// aside.
     fn words_alone_find(&self) -> bool {
         let mut q = self.list_query(&self.query, None, false);
         q.need.clear();
@@ -1300,16 +1227,11 @@ impl Rustyard {
         !search::find(&self.index, &q).hits.is_empty()
     }
 
-    /// Whether the words of the search find any app, the features pressed
-    /// aside, as the last search found.
     pub(super) fn words_find(&self) -> bool {
         self.found(0);
         self.searched.borrow().as_ref().is_none_or(|s| s.words_find)
     }
 
-    /// The apps a category page lists, in order, and those no claim speaks
-    /// of. With features pressed they come as search finds them, the apps
-    /// known to have them all fully first; without, in the order picked.
     pub(super) fn browsed(&self) -> (Vec<&App>, needs::Unknown) {
         let mut browsed = self.browsed.borrow_mut();
         let fresh = browsed.as_ref().is_some_and(|b| {
@@ -1338,7 +1260,6 @@ impl Rustyard {
         (apps, browsed.unknown)
     }
 
-    /// What [`Self::browsed`] keeps: the apps as positions in the index.
     fn list_browsed(&self) -> (Vec<usize>, needs::Unknown) {
         let all = &self.index.apps;
         if !self.need.is_empty() {
@@ -1359,7 +1280,6 @@ impl Rustyard {
         (apps, needs::Unknown::default())
     }
 
-    /// Every app, or a category's, in the order picked.
     pub(super) fn browse(&self) -> Element<'_, Message> {
         let (apps, unknown) = self.browsed();
         let count = apps.len();
@@ -1442,18 +1362,67 @@ impl Rustyard {
         .into()
     }
 
-    fn back_label(&self) -> &'static str {
-        match self.page {
+    fn back_label(&self) -> String {
+        let place = match self.page {
+            Page::Discover if !self.query.trim().is_empty() => "search results",
             Page::Discover => "Discover",
-            Page::Browse => "Categories",
+            Page::Browse => {
+                return format!(
+                    "Back to {}",
+                    self.category.as_deref().map_or("Categories".into(), capitalize)
+                );
+            }
             Page::Apps => "My apps",
             Page::Oxidize => self.oxidize_label(),
             Page::Settings => "Settings",
             Page::Port => "Oxidize your app",
-        }
+        };
+        format!("Back to {place}")
     }
 
-    /// The steps an app's page offers, the main one first, in ink.
+    pub(super) fn back_bar(&self) -> Option<Element<'_, Message>> {
+        let id = self.detail.as_ref()?;
+        let back = tooltip(
+            button(center(pixels::glyph(pixels::CHEVRON_LEFT, 1.5)))
+                .width(32)
+                .height(32)
+                .padding(0)
+                .style(style::secondary)
+                .on_press(Message::Back),
+            container(text(self.back_label()).size(12))
+                .padding([7, 10])
+                .style(style::hint),
+            tooltip::Position::Bottom,
+        )
+        .gap(6);
+        let mut trail = row![back].spacing(12).align_y(Alignment::Center);
+        if let Some(app) = self.index.app(id) {
+            let mut path = row![].spacing(8).align_y(Alignment::Center);
+            if let Some(c) = &app.manifest.category {
+                path = path
+                    .push(
+                        button(text(capitalize(c)).size(14))
+                            .padding(0)
+                            .style(style::link)
+                            .on_press(Message::Category(Some(c.clone()))),
+                    )
+                    .push(faint("/").size(14));
+            }
+            trail = trail.push(path.push(muted(app.manifest.name.clone()).size(14)));
+        }
+        Some(
+            container(container(trail).width(FILL).max_width(PAGE_WIDTH))
+                .padding(iced::Padding {
+                    top: 4.0,
+                    right: PAGE_MARGIN,
+                    bottom: 8.0,
+                    left: PAGE_MARGIN,
+                })
+                .center_x(FILL)
+                .into(),
+        )
+    }
+
     fn detail_actions<'a>(&'a self, app: &'a App) -> Vec<Element<'a, Message>> {
         let id = app.id();
         let receipt = self.receipt(id);
@@ -1468,7 +1437,11 @@ impl Rustyard {
                 out.push(
                     wide(
                         match receipt {
-                            None => format!("Install and use for {}", self.old_names(id).join(", ")),
+                            None => format!(
+                                "{} and use for {}",
+                                self.install_word(id),
+                                self.old_names(id).join(", ")
+                            ),
                             Some(_) => format!("Use for {}", self.old_names(id).join(", ")),
                         },
                         style::primary,
@@ -1477,9 +1450,16 @@ impl Rustyard {
                     .into(),
                 );
                 out.push(match (receipt, update) {
-                    (None, _) => wide("Install alongside", style::secondary)
-                        .on_press(Message::Install(vec![id.into()], Intent::Copy))
-                        .into(),
+                    (None, _) => wide(
+                        if self.unmanaged(id).is_some() {
+                            "Manage with Rustyard"
+                        } else {
+                            "Install alongside"
+                        },
+                        style::secondary,
+                    )
+                    .on_press(Message::Install(vec![id.into()], Intent::Copy))
+                    .into(),
                     (Some(_), true) => wide("Update", style::secondary)
                         .on_press(Message::Install(vec![id.into()], Intent::Update))
                         .into(),
@@ -1510,7 +1490,7 @@ impl Rustyard {
                 }
             } else if self.available_here(app) {
                 out.push(
-                    wide("Install", style::primary)
+                    wide(self.install_word(id), style::primary)
                         .on_press(Message::Install(vec![id.into()], Intent::Copy))
                         .into(),
                 );
@@ -1539,34 +1519,11 @@ impl Rustyard {
         out
     }
 
-    /// An app's page, laid out as on the website: where it sits, its name
-    /// and what it is, a panel of what to do with it, what it replaces and
-    /// how it installs, with its details in a column on the right.
     pub(super) fn detail_view(&self, id: &str) -> Element<'_, Message> {
-        let back = button(text(self.back_label()).size(14))
-            .padding(0)
-            .style(style::link)
-            .on_press(Message::Back);
         let Some(app) = self.index.app(id) else {
-            return column![back, muted("This application is no longer in the registry.")]
-                .spacing(16)
-                .into();
+            return muted("This application is no longer in the registry.").into();
         };
         let receipt = self.receipt(id);
-
-        let slash = || faint("/").size(14);
-        let mut trail = row![back, slash()].spacing(8).align_y(Alignment::Center);
-        if let Some(c) = &app.manifest.category {
-            trail = trail
-                .push(
-                    button(text(capitalize(c)).size(14))
-                        .padding(0)
-                        .style(style::link)
-                        .on_press(Message::Category(Some(c.clone()))),
-                )
-                .push(slash());
-        }
-        trail = trail.push(muted(app.manifest.name.clone()).size(14));
 
         let mut chips = row![].spacing(6).align_y(Alignment::Center);
         if app.manifest.kind != Kind::Application {
@@ -1758,7 +1715,6 @@ impl Rustyard {
             row![main, side].spacing(32).align_y(Alignment::Start).into()
         };
         column![
-            trail,
             header,
             actions,
             (!notices.is_empty()).then(|| Column::with_children(notices).spacing(10)),
@@ -1771,8 +1727,6 @@ impl Rustyard {
         .into()
     }
 
-    /// How closely an app stands in for `alt`, where the registry has no notes
-    /// on it.
     fn fit_in_words(&self, alt: &Alternative) -> String {
         match alt.relation() {
             Relation::Direct => "Same job, same way of working: what you know carries over.".into(),
@@ -1783,10 +1737,6 @@ impl Rustyard {
         }
     }
 
-    /// What the app is to the first of the programs it stands in for. Its
-    /// mark and lead carry the relation's colour; the box stays neutral, as
-    /// this is a comparison, not a warning. `None` for a single program, as
-    /// the Replaces section says it all.
     fn callout<'a>(&self, app: &'a App) -> Option<Element<'a, Message>> {
         let [alt, _, ..] = app.manifest.alternatives_to.as_slice() else {
             return None;
@@ -1830,7 +1780,6 @@ impl Rustyard {
         )
     }
 
-    /// Three more apps of the same category, the most starred first.
     fn more_in_category<'a>(&'a self, app: &'a App) -> Option<Element<'a, Message>> {
         let category = app.manifest.category.as_deref()?;
         let others: Vec<&App> = self
@@ -1940,8 +1889,6 @@ impl Rustyard {
         column![hairline(), strip, hairline()].into()
     }
 
-    /// The website's "App details" panel: a fact a row, the value on the
-    /// right.
     fn app_details<'a>(&'a self, app: &'a App, receipt: Option<&'a Receipt>) -> Element<'a, Message> {
         let fact = |k: &'static str, v: Element<'a, Message>| -> Element<'a, Message> {
             row![
@@ -2030,8 +1977,6 @@ impl Rustyard {
         container(rows).padding([16, 18]).width(FILL).style(style::card).into()
     }
 
-    /// The website's nudge beside an app: who finds it here can help
-    /// others find Rustyard.
     fn found_here<'a>(&self, app: &'a App) -> Element<'a, Message> {
         panel(
             column![
@@ -2090,9 +2035,6 @@ impl Rustyard {
     }
 }
 
-/// What the project says the app has or lacks, in its own words, each with
-/// a link to the page that says so. `None` when nothing is known: a feature
-/// with no claim is unknown, so it is left out, never shown as missing.
 fn features<'a>(index: &'a Index, app: &'a App) -> Option<Element<'a, Message>> {
     if app.meta.features.is_empty() {
         return None;
@@ -2139,8 +2081,6 @@ fn feature_row<'a>(index: &'a Index, claim: &'a Claim) -> Element<'a, Message> {
     .into()
 }
 
-/// Green for what the app has, amber for what it has with a catch, and
-/// quiet for what it does not have yet.
 fn state_tone(state: State) -> Tone {
     match state {
         State::Yes => Tone::Patina,
@@ -2149,15 +2089,11 @@ fn state_tone(state: State) -> Tone {
     }
 }
 
-/// A page's address as a link's words: without `https://` or a closing
-/// slash, and cut short when long.
 fn page_name(url: &str) -> String {
     let bare = url.strip_prefix("https://").unwrap_or(url);
     clip(bare.strip_suffix('/').unwrap_or(bare), 56)
 }
 
-/// Where to give money to the project, from its funding file: the first
-/// link as a button, the others beside it. `None` when it lists none.
 fn donate(app: &App) -> Option<Element<'_, Message>> {
     let mut links = app.funding();
     let first = links.next()?;
@@ -2232,7 +2168,6 @@ mod tests {
         assert!(!rows[0].0.manifest.gui);
     }
 
-    /// Marks what is cached, so that a list still marked was not made again.
     fn listed_again(app: &Rustyard) -> bool {
         let mark = needs::Unknown {
             left_out: usize::MAX,
@@ -2305,7 +2240,6 @@ mod tests {
         assert_eq!(clip("for a b", 6), "for a…");
     }
 
-    /// The app's own fonts, loaded as at its start.
     fn load_fonts() {
         let mut fonts = iced::advanced::graphics::text::font_system().write().unwrap();
         for font in style::FONTS {
@@ -2313,7 +2247,6 @@ mod tests {
         }
     }
 
-    /// Checks that `s` is cut to the longest start that fits in `room`.
     fn assert_cut_to_fit(s: &str, room: f32) {
         let cut = fit_line(s, room);
         let start = cut.strip_suffix('…').expect("cut with an ellipsis");
@@ -2324,19 +2257,16 @@ mod tests {
         assert!(heading_width(&longer) > room, "{longer} fits too");
     }
 
-    /// A card's line at the size the window opens with.
     fn default_line() -> f32 {
         columns(page_width(chrome::settings().size.width)).1 - 44.0
     }
 
-    /// Draws without a window, in the app's own fonts.
     fn software_renderer() -> iced::Renderer {
         load_fonts();
         let renderer = <iced::Renderer as Headless>::new(style::UI, 16.0.into(), Some("tiny-skia"));
         iced::futures::executor::block_on(renderer).expect("a software renderer")
     }
 
-    /// Collects the texts of a widget and where each is drawn.
     struct Texts(Vec<(String, Rectangle)>);
 
     impl widget::Operation for Texts {
@@ -2349,7 +2279,6 @@ mod tests {
         }
     }
 
-    /// Lays `element` out in at most `room`: its boxes and its texts.
     fn lay_out(
         mut element: Element<'_, Message>,
         room: Size,
@@ -2394,7 +2323,6 @@ mod tests {
         );
     }
 
-    /// How much room `s` takes at `size`, wrapped at `width`.
     fn text_size(s: &str, size: f32, width: f32) -> Size {
         use iced::advanced::text::{Alignment, Paragraph, Renderer, Text};
         let p = <iced::Renderer as Renderer>::Paragraph::with_text(Text {
@@ -2447,8 +2375,6 @@ mod tests {
         assert!(shown.starts_with("for grep, The") && shown.ends_with('…'), "{shown}");
     }
 
-    /// Lays a card's lines out as they are drawn: nothing may leave the card,
-    /// and every card's are as high.
     #[test]
     fn a_for_line_and_its_box_stay_on_the_card() {
         let renderer = software_renderer();
@@ -2490,8 +2416,6 @@ mod tests {
         assert_eq!(fit_line("", 0.0), "");
     }
 
-    /// Descriptions of every kind: short, long, in other writing systems,
-    /// with letters made of several characters, and not made of words.
     const DESCRIPTIONS: [&str; 10] = [
         "",
         "A fast grep.",
@@ -2514,8 +2438,6 @@ mod tests {
          pneumonoultramicroscopicsilicovolcanoconiosis",
     ];
 
-    /// How many lines `s` takes when drawn `width` wide, and how wide the
-    /// widest is.
     fn lines(s: &str, size: f32, line_height: text::LineHeight, width: f32) -> (f32, f32) {
         use iced::advanced::text::{Alignment, Paragraph, Renderer, Text};
         let drawn = <iced::Renderer as Renderer>::Paragraph::with_text(Text {
@@ -2533,22 +2455,17 @@ mod tests {
         ((all.height / line_height.to_absolute(size.into()).0).round(), all.width)
     }
 
-    /// Whether `at` is between two letters of `s`, not inside one that is
-    /// made of several characters.
     fn between_letters(s: &str, at: usize) -> bool {
         let (before, after) = s.split_at(at);
         let joins = |c: char| {
             matches!(c, '\u{300}'..='\u{36f}' | '\u{64b}'..='\u{65f}' | '\u{93a}'..='\u{93c}' | '\u{93e}'..='\u{94f}'
                 | '\u{200d}' | '\u{fe0f}' | '\u{1f3fb}'..='\u{1f3ff}')
         };
-        // Two of these make a flag.
         let flag = |c: &char| matches!(c, '\u{1f1e6}'..='\u{1f1ff}');
         let half_a_flag = before.chars().rev().take_while(flag).count() % 2 == 1;
         !after.starts_with(joins) && !before.ends_with('\u{200d}') && !half_a_flag
     }
 
-    /// Checks that `shown` is all of `s` if `room` holds it, and otherwise a
-    /// start of it and an ellipsis, on as many whole lines as there are.
     fn assert_whole_lines(s: &str, shown: &str, size: f32, line_height: text::LineHeight, room: Size) {
         let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
         let fit = (room.height / line_height.to_absolute(size.into()).0 + 0.01).floor();
@@ -2574,7 +2491,6 @@ mod tests {
         assert_eq!(used, fit, "more fits in {room:?}: {shown}");
     }
 
-    /// The registry's apps, and one with each of [`DESCRIPTIONS`].
     fn described() -> Index {
         let mut index = Index::parse(registry::bundled().as_bytes()).unwrap();
         for s in DESCRIPTIONS {
@@ -2585,14 +2501,11 @@ mod tests {
         index
     }
 
-    /// A card's width in the smallest window, the one Rustyard opens and a
-    /// wide one.
     fn card_widths() -> [f32; 3] {
         let window = chrome::settings();
         [window.min_size.unwrap().width, window.size.width, 1920.0].map(|w| columns(page_width(w)).1)
     }
 
-    /// The rows of `app`'s card, with a blank logo and nothing in the last.
     fn body_of<'a>(index: &Index, app: &'a App, width: f32) -> Element<'a, Message> {
         let alts = &app.manifest.alternatives_to;
         let old: Vec<&str> = alts.iter().map(|a| index.incumbent_name(a.name())).collect();
@@ -2702,7 +2615,6 @@ mod tests {
         let index = described();
         let (size, line_height) = (13.0, text::LineHeight::Relative(1.35));
         for width in card_widths() {
-            // Less its padding, the logo and the space after that.
             let room = Size::new(width - 32.0 - 56.0 - 14.0, 36.0);
             for app in &index.apps {
                 let (about, texts) = lay_out(shop_about(app), Size::new(room.width, 1000.0), &renderer);
@@ -2811,7 +2723,29 @@ mod tests {
         Rustyard::boot_in(Paths::under(dir)).0
     }
 
-    /// The texts of `id`'s page, from the top.
+    #[test]
+    fn an_app_page_has_a_back_button_that_says_where_it_goes() {
+        let renderer = software_renderer();
+        let mut app = opened("back-button");
+        assert!(app.back_bar().is_none(), "a list has nowhere to go back to");
+        let id = app.index.apps[0].id().to_string();
+        let name = app.index.apps[0].manifest.name.clone();
+        for (from, says) in [
+            (Message::Nav(Page::Discover), "Back to Discover"),
+            (Message::Nav(Page::Browse), "Back to Categories"),
+            (Message::Category(Some("terminal".into())), "Back to Terminal"),
+            (Message::Query("grep".into()), "Back to search results"),
+            (Message::Nav(Page::Apps), "Back to My apps"),
+        ] {
+            let _ = app.update(from);
+            let _ = app.update(Message::Open(id.clone()));
+            let bar = app.back_bar().expect("an app's page has a way back");
+            let (_, texts) = lay_out(bar, Size::new(600.0, 60.0), &renderer);
+            assert_eq!(app.back_label(), says);
+            assert!(texts.iter().any(|(t, _)| *t == name), "{name}: {texts:?}");
+        }
+    }
+
     fn page_of(app: &Rustyard, id: &str, renderer: &iced::Renderer) -> Vec<(String, Rectangle)> {
         lay_out(app.detail_view(id), Size::new(1000.0, 10_000.0), renderer).1
     }
@@ -2821,7 +2755,6 @@ mod tests {
         found.unwrap_or_else(|| panic!("no {what}: {texts:?}")).1.y
     }
 
-    /// ripgrep, with `alternatives` as what it replaces.
     fn replacing(app: &mut Rustyard, alternatives: Vec<Alternative>) {
         let index = Arc::make_mut(&mut app.index);
         let app = index.apps.iter_mut().find(|a| a.id() == "ripgrep").unwrap();

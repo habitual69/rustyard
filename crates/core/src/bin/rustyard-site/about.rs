@@ -1,12 +1,11 @@
-//! The pages about Rustyard: why, about, agents and code signing.
-
 use crate::alternatives::replaced_programs;
 use crate::layout::{breadcrumbs, command, features, json_ld, layout, pixel};
-use crate::people::{Contributor, Faces, avatar};
+use crate::people::{Contributor, Faces, avatar, badge_file, crew};
 use crate::rustyard::{API, GLAMA_CONNECTOR, REPLACES, REPO, SITE, TO_REPO, rustyard_version};
 use crate::static_files::{BADGE, asset};
 use crate::text::{esc, listed};
 use rustyard_core::credits::{self, PEOPLE, Person};
+use rustyard_core::crew::STAMPS;
 use rustyard_core::registry::Index;
 use serde_json::{Value, json};
 use std::fmt::Write;
@@ -97,7 +96,6 @@ GET {api}/v1/apps/ripgrep</code></pre>
     )
 }
 
-/// A person as schema.org sees them, with an id the other pages point to.
 pub(super) fn person_ld(p: &Person) -> Value {
     let mut same: Vec<&str> = p.linkedin.into_iter().collect();
     same.push(p.github);
@@ -149,7 +147,7 @@ pub(super) fn rustyard_ld(version: &str) -> Vec<Value> {
     ]
 }
 
-/// Where the site's borrowed artwork and fonts come from, as their licences ask.
+// EXTERNAL: CC-BY 4.0 requires this credit for the Rust logo.
 const ARTWORK: &str = r#"<section class="block doc"><h2>Artwork and fonts</h2>
 <p>The R in the front page’s headline is the Rust logo © Rust Foundation, <a href="https://creativecommons.org/licenses/by/4.0/">CC-BY 4.0</a>, from <a href="https://github.com/rust-lang/rust-artwork">rust-lang/rust-artwork</a>, recoloured. Rustyard is not affiliated with or endorsed by the Rust Foundation.</p>
 <p>The site is set in Geist and Geist Mono by Vercel, under the SIL Open Font License, which is served beside the fonts.</p></section>
@@ -217,13 +215,10 @@ pub(super) fn why_page(index: &Index) -> String {
     )
 }
 
-/// Where signing with SignPath stands. Once they have accepted Rustyard and
-/// the Windows files are signed, replace all of it with `<p>` and SignPath's
-/// sentence alone; the rest of the page stays true.
 const SIGNING_STATUS: &str = r#"<p><strong>The Windows files are not code-signed yet</strong>, so Windows may show a warning the first time you open one. We have applied to <a href="https://signpath.org">SignPath Foundation</a>, which signs open-source software for free. They have not accepted us yet.</p>
 <p>Once they accept us and signing starts, this will apply to the Windows files: “Free code signing provided by <a href="https://about.signpath.io">SignPath.io</a>, certificate by <a href="https://signpath.org">SignPath Foundation</a>”.</p>"#;
 
-/// The policy SignPath Foundation asks a project to publish before it applies.
+// EXTERNAL: SignPath Foundation requires a project to publish this policy before it applies.
 pub(super) fn signing_page() -> String {
     let people: Vec<String> = PEOPLE
         .iter()
@@ -258,7 +253,7 @@ pub(super) fn signing_page() -> String {
 <p>Everything else it downloads is something you asked for: an app comes from the address in its listing, usually on GitHub. If you let Rustyard use a package manager you already have, such as WinGet or Homebrew, that program makes its own requests.</p>
 <p>Like any download, a request shows the server your IP address and which file you want. Rustyard adds its own name and version, and for the list of apps a tag that says which copy you already have. It never sends your searches or the programs it finds on your computer. What GitHub does with requests is in <a href="https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement">GitHub’s privacy statement</a>.</p>
 <h2>Removing Rustyard</h2>
-<p>On Windows, remove it under Installed apps in Settings, or run <code>rustyard self uninstall</code>. If you installed it with a package manager, remove it there. Otherwise delete the app or the program file. The apps you installed with Rustyard stay. On Windows, <code>rustyard self uninstall --apps</code> removes them too, except those that came with an installer of their own: remove these under Installed apps.</p>
+<p>On Windows, remove it under Installed apps in Settings, or run <code>rustyard self uninstall</code>. If you installed it with a package manager, remove it there. Otherwise delete the app or the program file. The apps you installed with Rustyard stay. On Windows, <code>rustyard self uninstall --apps</code> removes them too, except those that came with an installer of their own: remove these under Installed apps. Apps your package manager had before Rustyard managed them also stay.</p>
 </div>
 "#,
         people = listed(&people),
@@ -279,6 +274,68 @@ pub(super) fn signing_page() -> String {
         "Who can change Rustyard, who has to approve code signing, how its releases are built, and what the app sends over the network.",
         "code-signing/",
         &body,
+    )
+}
+
+fn contributors(thanks: &[Contributor]) -> String {
+    if thanks.is_empty() {
+        return String::new();
+    }
+    let crew = crew(thanks);
+    let mut out = format!(
+        r#"<section id="thanks" class="block contributors"><h2>Contributors</h2><p class="intro">Thank you to everyone who has added an app, fixed a bug, improved Rustyard or had an idea that someone built. The MVPs made the most changes to Rustyard itself. Everyone else is grouped by <a {TO_REPO} href="{REPO}/blob/main/CONTRIBUTING.md#crew-levels-and-stamps">crew level</a>.</p>"#
+    );
+    let key: String = STAMPS
+        .iter()
+        .map(|s| format!("<li>{} <b>{}</b> {}</li>", s.icon, s.name, s.did))
+        .collect();
+    let _ = write!(out, r#"<h3>Stamps</h3><ul class="stamps">{key}</ul>"#);
+    if !crew.mvps.is_empty() {
+        let _ = write!(
+            out,
+            r#"<h3><img src="{}" width="33" height="24" alt="">MVPs</h3>{}"#,
+            asset("art/crown.svg"),
+            faces_grid(&crew.mvps)
+        );
+    }
+    for (level, people) in &crew.levels {
+        let _ = write!(
+            out,
+            r#"<h3><img src="{}" width="216" height="60" alt="{}"></h3>{}"#,
+            asset(&badge_file(level)),
+            level.name,
+            faces_grid(people)
+        );
+    }
+    out.push_str("</section>\n");
+    out
+}
+
+fn faces_grid(people: &[&Contributor]) -> String {
+    let faces: String = people
+        .iter()
+        .map(|c| {
+            format!(
+                r#"<li><a {TO_REPO} href="https://github.com/{0}" title="{0}">{1}<b>{0}</b></a>{2}{3}</li>"#,
+                c.login,
+                avatar(c),
+                c.work.summary(),
+                stamps(c)
+            )
+        })
+        .collect();
+    format!(r#"<ul class="faces">{faces}</ul>"#)
+}
+
+fn stamps(c: &Contributor) -> String {
+    if c.work.stamps.is_empty() {
+        return String::new();
+    }
+    let names: Vec<&str> = c.work.stamps.iter().map(|s| s.name).collect();
+    format!(
+        r#"<span class="stamp-card" role="img" aria-label="Stamps: {0}" title="{0}">{1}</span>"#,
+        names.join(", "),
+        c.work.stamp_icons()
     )
 }
 
@@ -305,7 +362,7 @@ pub(super) fn about_page(index: &Index, faces: &Faces) -> String {
             esc(&p.login.to_lowercase()),
             avatar(faces.team.iter().find(|c| c.login == p.login).unwrap_or(&Contributor {
                 login: p.login.to_string(),
-                avatar: None,
+                ..Contributor::default()
             })),
             esc(p.name),
             links.join(" · ")
@@ -332,23 +389,7 @@ pub(super) fn about_page(index: &Index, faces: &Faces) -> String {
             ),
         ])
     );
-    if !faces.thanks.is_empty() {
-        let grid: String = faces
-            .thanks
-            .iter()
-            .map(|c| {
-                format!(
-                    r#"<li><a {TO_REPO} href="https://github.com/{0}" title="{0}" aria-label="{0}">{1}</a></li>"#,
-                    c.login,
-                    avatar(c)
-                )
-            })
-            .collect();
-        let _ = writeln!(
-            body,
-            r#"<section class="block contributors"><h2>Contributors</h2><p class="intro">Thank you to everyone who has added an app, fixed a bug or improved Rustyard.</p><ul class="faces">{grid}</ul></section>"#
-        );
-    }
+    body.push_str(&contributors(&faces.thanks));
     body.push_str(ARTWORK);
     let mut graph = vec![json!({
         "@type": "AboutPage",
@@ -377,7 +418,7 @@ pub(super) fn about_page(index: &Index, faces: &Faces) -> String {
 mod tests {
     use super::*;
     use crate::data_files::llms;
-    use crate::test_support::{main_of, page_at, thanks, without_tags};
+    use crate::test_support::{crew_members, main_of, page_at, thanks, without_tags};
     use rustyard_core::registry::bundled;
 
     #[test]
@@ -390,11 +431,24 @@ mod tests {
         };
         let about = about_page(&index, &faces);
         assert!(about.contains(
-            r#"<li><a referrerpolicy="origin" href="https://github.com/Squirreljetpack" title="Squirreljetpack" aria-label="Squirreljetpack"><img class="avatar" src="/avatars/0a1b2c3d4e5f6071.png" width="40" height="40" alt="" loading="lazy"></a></li>"#
+            r#"<li><a referrerpolicy="origin" href="https://github.com/Squirreljetpack" title="Squirreljetpack"><img class="avatar" src="/avatars/0a1b2c3d4e5f6071.png" width="40" height="40" alt="" loading="lazy"><b>Squirreljetpack</b></a></li>"#
         ));
         assert!(about.contains(
-            r#"<li><a referrerpolicy="origin" href="https://github.com/erkamyaman" title="erkamyaman" aria-label="erkamyaman"><span class="avatar" aria-hidden="true">E</span></a></li>"#
+            r#"<li><a referrerpolicy="origin" href="https://github.com/erkamyaman" title="erkamyaman"><span class="avatar" aria-hidden="true">E</span><b>erkamyaman</b></a></li>"#
         ));
+    }
+
+    #[test]
+    fn the_about_page_shows_mvps_first_and_then_the_highest_level() {
+        let html = contributors(&crew_members());
+        let at = |text: &str| html.find(text).unwrap_or_else(|| panic!("no {text} in {html}"));
+        assert!(at("MVPs</h3>") < at(r#"href="https://github.com/fixer""#));
+        assert!(at("<b>fixer</b>") < at(r#"alt="Rigger""#));
+        assert!(html.contains(
+            r#"1 app<span class="stamp-card" role="img" aria-label="Stamps: Cargo" title="Cargo">📦</span>"#
+        ));
+        assert!(at("<b>three</b></a>1 app") < at(r#"alt="Deckhand""#));
+        assert!(at(r#"alt="Deckhand""#) < at("<b>one</b>"));
     }
 
     #[test]
@@ -404,6 +458,7 @@ mod tests {
         faces.team.push(Contributor {
             login: PEOPLE[0].login.to_string(),
             avatar: thanks()[0].avatar.clone(),
+            ..Contributor::default()
         });
         let about = about_page(&index, &faces);
         let card = |p: &Person| {
@@ -443,7 +498,6 @@ mod tests {
         assert!(readme.contains(&format!(r#"<a href="{SITE}/code-signing/">Code signing policy</a>"#)));
     }
 
-    /// Change this test together with [`SIGNING_STATUS`] when signing starts.
     #[test]
     fn no_page_says_the_windows_files_are_signed_before_they_are() {
         let policy = page_at("code-signing/");
@@ -451,7 +505,6 @@ mod tests {
         assert!(text.contains("not code-signed yet"), "{text}");
         assert!(text.contains("have not accepted us yet"), "{text}");
 
-        // The sentence SignPath asks for is a promise so far, not a fact.
         let sentence = "Free code signing provided by SignPath.io, certificate by SignPath Foundation";
         assert_eq!(text.matches(sentence).count(), 1, "{text}");
         let paragraph = text.lines().find(|l| l.contains(sentence)).unwrap();
@@ -463,7 +516,6 @@ mod tests {
 
         for path in ["code-signing/", "get/", "why/", ""] {
             let html = page_at(path);
-            // With the tags too, for the description in the page's head.
             let seen = format!("{html}\n{}", without_tags(&html)).to_lowercase();
             for claim in [
                 "windows files are signed",
@@ -482,13 +534,12 @@ mod tests {
         let policy = page_at("code-signing/");
         let text = without_tags(main_of(&policy));
         let missing: Vec<&str> = [
-            // pgrust's macOS file is on pgrust.com.
+            // EXTERNAL: pgrust publishes its macOS build on pgrust.com, not on GitHub.
             "nearly always to GitHub",
             "They come from the address in the app’s listing",
-            // An automatic update asks for release details too.
             "an app you look at, install or update",
-            // `install::remove` runs no uninstaller for `Method::Assisted`.
             "except those that came with an installer of their own",
+            "Apps your package manager had before Rustyard managed them also stay",
         ]
         .into_iter()
         .filter(|exception| !text.contains(exception))

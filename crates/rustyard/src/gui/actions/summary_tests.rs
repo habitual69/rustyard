@@ -1,6 +1,3 @@
-//! The toast after an update must say when nothing newer was there, so the
-//! row that did not change does not look stale.
-
 use super::*;
 
 fn receipt(id: &str, version: &str, method: Method) -> Receipt {
@@ -29,6 +26,7 @@ fn brew(id: &str, version: &str) -> Receipt {
         Method::Package {
             manager: Manager::Homebrew,
             package: id.into(),
+            installed_by: Some(receipts::InstalledBy::Rustyard),
         },
     )
 }

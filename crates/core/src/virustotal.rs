@@ -1,27 +1,22 @@
-//! VirusTotal. Clients only link to a file's page. The registry's review of
-//! a newly submitted app looks its files up and uploads unknown ones.
-
 #[cfg(feature = "net")]
 use crate::net;
 use crate::{Result, bail};
 use serde_json::Value;
+use std::collections::BTreeMap;
 #[cfg(feature = "net")]
 use std::time::Duration;
 
 #[cfg(feature = "net")]
 const API: &str = "https://www.virustotal.com/api/v3";
 
-/// The largest file VirusTotal accepts.
+// EXTERNAL: VirusTotal accepts files up to 650 MB, and those over 32 MB only at an upload URL it hands out.
 pub const MAX_UPLOAD: u64 = 650 * 1024 * 1024;
 #[cfg(feature = "net")]
 const MAX_DIRECT_UPLOAD: usize = 32 * 1024 * 1024;
 
-/// Engines other than Microsoft Defender that may flag a file before a
-/// review asks a maintainer to look. Generic machine-learning detections on
-/// unsigned installers are common and rarely mean anything.
+// EXTERNAL: antivirus engines often flag unsigned installers on generic machine learning alone.
 pub const MAX_OTHER_FLAGS: u32 = 2;
 
-/// VirusTotal's page for a file: its report, or an offer to scan it.
 pub fn report_url(sha256: &str) -> String {
     format!("https://www.virustotal.com/gui/file/{}", sha256.to_ascii_lowercase())
 }
@@ -33,16 +28,13 @@ pub fn sha256_of(digest: &str) -> Option<&str> {
         .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-/// What VirusTotal knows about a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Lookup {
     Done(Scan),
-    /// Uploaded, but not analysed yet.
     Pending,
     Unknown,
 }
 
-/// A finished VirusTotal analysis of one file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Scan {
     /// Lowercase hex.
@@ -53,8 +45,8 @@ pub struct Scan {
     pub engines: u32,
     /// Microsoft Defender calls it malicious or suspicious.
     pub defender: bool,
-    /// The engines that flag it, by name, sorted.
-    pub flagged_by: Vec<String>,
+    /// What each engine that flags it calls it, by engine.
+    pub flagged_by: BTreeMap<String, String>,
 }
 
 impl Scan {
@@ -74,12 +66,14 @@ impl Scan {
         };
         let flags = |c: &str| matches!(c, "malicious" | "suspicious");
         let verdicts: Vec<String> = results.values().map(category).collect();
-        let mut flagged_by: Vec<String> = results
+        let flagged_by = results
             .iter()
             .filter(|(_, r)| flags(&category(r)))
-            .map(|(name, _)| engine_name(name))
+            .map(|(name, r)| {
+                let label = r.get("result").and_then(Value::as_str).unwrap_or("unnamed");
+                (engine_name(name), label.to_string())
+            })
             .collect();
-        flagged_by.sort();
         Some(Scan {
             sha256: sha256.to_ascii_lowercase(),
             flagged: verdicts.iter().filter(|c| flags(c)).count() as u32,
@@ -90,6 +84,10 @@ impl Scan {
             defender: results.get("Microsoft").is_some_and(|r| flags(&category(r))),
             flagged_by,
         })
+    }
+
+    pub fn only_defender(&self) -> bool {
+        self.defender && self.flagged == 1
     }
 
     pub fn clean(&self) -> bool {
@@ -242,7 +240,7 @@ mod tests {
                 flagged: 1,
                 engines: 3,
                 defender: false,
-                flagged_by: vec!["Trapmine".into()],
+                flagged_by: BTreeMap::from([("Trapmine".into(), "Suspicious.low.ml.score".into())]),
             }
         );
         assert!(scan.clean());
@@ -259,13 +257,13 @@ mod tests {
         )
         .unwrap();
         assert!(scan.defender && !scan.clean());
-        assert_eq!(scan.flagged_by, ["Microsoft Defender"]);
+        assert_eq!(scan.flagged_by["Microsoft Defender"], "Trojan:Win32/Bearfoos.A!ml");
         let many = Scan {
             sha256: HASH.into(),
             flagged: MAX_OTHER_FLAGS + 1,
             engines: 60,
             defender: false,
-            flagged_by: Vec::new(),
+            flagged_by: BTreeMap::new(),
         };
         assert!(!many.clean());
     }

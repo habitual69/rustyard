@@ -1,35 +1,25 @@
-//! `review`: for a pull request that adds an application, or points one at
-//! another repository, what it would install and the checks that need
-//! GitHub or VirusTotal: where its files came from, who publishes it, how old
-//! the release is and, for a new project, VirusTotal's verdict. The workflow
-//! adds the source review and the sandbox run (see `audit`) and posts the
-//! result as a comment, so contributors never upload anything themselves.
-
 use super::audit::{AppReview, Check, FileRef, Outcome, Target, plain};
+use super::flagged::{self, Detections, Flagged, Submission};
 use super::release_files::{linux_file, offered_files};
 use super::resolve::enrich;
 use rustyard_core::github;
 use rustyard_core::manifest::{Manifest, Source};
 use rustyard_core::net;
 use rustyard_core::policy::{Policy, rfc3339};
-use rustyard_core::registry;
+use rustyard_core::registry::{self, App};
 use rustyard_core::virustotal::{self, Lookup, MAX_OTHER_FLAGS, Scan};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// The free API allows 4 requests a minute.
+// EXTERNAL: VirusTotal's free API allows 4 requests a minute.
 const PACE: Duration = Duration::from_secs(15);
-/// How long to wait between lookups of a file VirusTotal is still analysing.
 const WAIT: Duration = Duration::from_secs(30);
-/// Lookups of one file before it counts as still being analysed.
 const POLLS: u32 = 12;
 
-/// A file a platform installs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct File {
     pub name: String,
     pub url: String,
-    /// Lowercase hex, when GitHub or the manifest gives it.
     pub sha256: Option<String>,
 }
 
@@ -37,7 +27,6 @@ pub trait Scanner {
     fn lookup(&mut self, sha256: &str) -> Result<Lookup, String>;
     fn download(&mut self, url: &str) -> Result<Vec<u8>, String>;
     fn upload(&mut self, name: &str, bytes: &[u8]) -> Result<(), String>;
-    /// Before asking again about a file still being analysed.
     fn wait(&mut self);
 }
 
@@ -48,8 +37,6 @@ pub enum Verdict {
     Failed(String),
 }
 
-/// Look `file` up, upload it when VirusTotal does not know it, and wait up
-/// to `polls` more lookups for the analysis.
 pub fn scan_file(file: &File, vt: &mut dyn Scanner, polls: u32) -> (Option<String>, Verdict) {
     let mut bytes = None;
     let sha = match &file.sha256 {
@@ -90,9 +77,6 @@ pub fn scan_file(file: &File, vt: &mut dyn Scanner, polls: u32) -> (Option<Strin
     (Some(sha), Verdict::Pending)
 }
 
-/// Why a submitted manifest needs a review: it is new, it now points at
-/// another repository, or a maintainer asked to check a listed app again
-/// (`recheck`). `None` for any other change.
 pub fn reason(submitted: &Manifest, base: Option<&Manifest>, recheck: bool) -> Option<String> {
     let canon = |u: &str| u.trim_end_matches('/').trim_end_matches(".git").to_lowercase();
     match base {
@@ -102,12 +86,12 @@ pub fn reason(submitted: &Manifest, base: Option<&Manifest>, recheck: bool) -> O
             plain(&b.repository),
             plain(&submitted.repository)
         )),
+        Some(b) if b.install != submitted.install => Some("Listed app, with other download files".into()),
         Some(_) if recheck => Some("Listed app, checked again".into()),
         Some(_) => None,
     }
 }
 
-/// The files the platforms install: release files and fixed URLs.
 pub fn files(m: &Manifest, assets: &[rustyard_core::assets::Asset]) -> Vec<File> {
     let mut out: Vec<File> = offered_files(m, assets)
         .into_iter()
@@ -135,15 +119,12 @@ pub fn files(m: &Manifest, assets: &[rustyard_core::assets::Asset]) -> Vec<File>
     out
 }
 
-/// GitHub, for where the files came from and who publishes them.
 pub trait Lookups {
     fn attested(&mut self, owner: &str, repo: &str, sha256: &str) -> Result<bool, String>;
     fn release(&mut self, owner: &str, repo: &str, tag: &str) -> Result<Option<github::Release>, String>;
-    /// The tag's commit is on the repository's default branch.
     fn tag_on_default_branch(&mut self, owner: &str, repo: &str, tag: &str) -> Result<bool, String>;
     fn account(&mut self, login: &str) -> Result<Option<github::Account>, String>;
     fn owned_repos(&mut self, login: &str) -> Result<Vec<github::OwnedRepo>, String>;
-    /// The organisations `login` is a public member of.
     fn public_orgs(&mut self, login: &str) -> Result<Vec<String>, String>;
 }
 
@@ -179,9 +160,6 @@ impl Lookups for GitHub {
     }
 }
 
-/// Whether `user` makes the app in `owner/repo`: they own the repository,
-/// are a public member of the organisation that does, or uploaded a file of
-/// the release Rustyard installs.
 pub fn made_by(user: &str, owner: &str, repo: &str, tag: Option<&str>, gh: &mut dyn Lookups) -> bool {
     let same = |login: &str| login.eq_ignore_ascii_case(user);
     if same(owner) {
@@ -201,17 +179,12 @@ pub fn made_by(user: &str, owner: &str, repo: &str, tag: Option<&str>, gh: &mut 
         })
 }
 
-/// A GitHub login: what a mention may hold.
 pub fn is_login(s: &str) -> bool {
     (1..=39).contains(&s.len()) && !s.starts_with('-') && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
-/// A publisher's account younger than this needs a maintainer's look.
 const ACCOUNT_DAYS: u64 = 90;
-/// Followers that show an account is used, not only old.
 const FOLLOWERS: u64 = 10;
-/// A new project's release must be this old, so a bad one has time to be noticed.
-/// When VirusTotal is still analysing a file, look again after this long.
 const VT_RETRY_SECS: u64 = 3600;
 
 pub const PROVENANCE: &str = "Provenance";
@@ -219,8 +192,6 @@ pub const PUBLISHER: &str = "Publisher";
 pub const VIRUSTOTAL: &str = "VirusTotal";
 pub const MANIFEST: &str = "Manifest";
 
-/// Whether each file was built from the repository's source: GitHub attests
-/// the build, or GitHub Actions uploaded it from a tag on the default branch.
 pub fn provenance(files: &[File], owner: &str, repo: &str, tag: Option<&str>, gh: &mut dyn Lookups) -> Check {
     if files.is_empty() {
         return Check::new(
@@ -313,10 +284,6 @@ pub fn provenance(files: &[File], owner: &str, repo: &str, tag: Option<&str>, gh
     Check::new(PROVENANCE, outcome, detail)
 }
 
-/// How long the account behind the repository has existed.
-/// An account older than [`ACCOUNT_DAYS`] with a track record: another
-/// repository of its own, not a fork, at least that old, or [`FOLLOWERS`]
-/// followers. An old account bought to look trustworthy usually has neither.
 pub fn publisher(owner: &str, repo: &str, now: u64, gh: &mut dyn Lookups) -> Check {
     let account = match gh.account(owner) {
         Ok(Some(a)) => a,
@@ -383,47 +350,70 @@ pub fn publisher(owner: &str, repo: &str, now: u64, gh: &mut dyn Lookups) -> Che
     }
 }
 
-/// VirusTotal's verdict on each file, and the table of reports for the comment.
-fn virustotal_check(files: &[File], vt: Option<&mut dyn Scanner>, now: u64) -> (Check, String) {
+struct Scanned {
+    check: Check,
+    table: String,
+    flagged: Vec<(String, Scan)>,
+    sha256: Vec<String>,
+}
+
+impl Scanned {
+    fn nothing(check: Check) -> Scanned {
+        Scanned {
+            check,
+            table: String::new(),
+            flagged: Vec::new(),
+            sha256: Vec::new(),
+        }
+    }
+
+    fn detections(&self) -> Detections {
+        self.flagged.iter().flat_map(|(_, s)| s.flagged_by.clone()).collect()
+    }
+}
+
+fn virustotal_check(files: &[File], vt: Option<&mut dyn Scanner>, now: u64) -> Scanned {
     if files.is_empty() {
-        return (
-            Check::new(
-                VIRUSTOTAL,
-                Outcome::Pass,
-                "Nothing to scan: it installs only through package managers.",
-            ),
-            String::new(),
-        );
+        return Scanned::nothing(Check::new(
+            VIRUSTOTAL,
+            Outcome::Pass,
+            "Nothing to scan: it installs only through package managers.",
+        ));
     }
     let Some(vt) = vt else {
-        return (
-            Check::new(
-                VIRUSTOTAL,
-                Outcome::Human,
-                "Not scanned: `VIRUSTOTAL_API_KEY` is not set.",
-            ),
-            String::new(),
-        );
+        return Scanned::nothing(Check::new(
+            VIRUSTOTAL,
+            Outcome::Human,
+            "Not scanned: `VIRUSTOTAL_API_KEY` is not set.",
+        ));
     };
     let mut table = String::from("| File | VirusTotal |\n|---|---|\n");
     let mut outcome = Outcome::Pass;
     let mut flagged = Vec::new();
     let mut only_defender = Vec::new();
     let mut some_flags = false;
+    let mut scans = Vec::new();
+    let mut sha256 = Vec::new();
     for f in files {
         let (sha, verdict) = scan_file(f, vt, POLLS);
+        sha256.extend(sha.clone());
+        if let Verdict::Done(s) = &verdict
+            && s.flagged > 0
+        {
+            scans.push((f.name.clone(), s.clone()));
+        }
         let link = sha
             .as_deref()
             .map(|s| format!(" · [report]({})", virustotal::report_url(s)))
             .unwrap_or_default();
         let name = format!("`{}`", plain(&f.name));
         let (o, result) = match &verdict {
-            Verdict::Done(s) if s.defender && s.flagged == 1 => {
+            Verdict::Done(s) if s.only_defender() => {
                 only_defender.push(name.clone());
                 (Outcome::Human, "👀 Only Microsoft Defender flags it".to_string())
             }
             Verdict::Done(s) if !s.clean() => {
-                let by = engine_list(&s.flagged_by);
+                let by = engine_list(s.flagged_by.keys());
                 flagged.push(format!("{by} flag {name}"));
                 (
                     Outcome::Fail,
@@ -438,7 +428,7 @@ fn virustotal_check(files: &[File], vt: Option<&mut dyn Scanner>, now: u64) -> (
                         "✅ {} of {} engines flag it: {}",
                         s.flagged,
                         s.engines,
-                        engine_list(&s.flagged_by)
+                        engine_list(s.flagged_by.keys())
                     ),
                 )
             }
@@ -469,15 +459,20 @@ fn virustotal_check(files: &[File], vt: Option<&mut dyn Scanner>, now: u64) -> (
     if outcome == Outcome::Wait {
         check.until = Some(rfc3339(now + VT_RETRY_SECS));
     }
-    (check, table)
+    Scanned {
+        check,
+        table,
+        flagged: scans,
+        sha256,
+    }
 }
 
-/// "A, B and C", or the first five and how many more.
-fn engine_list(names: &[String]) -> String {
+fn engine_list<'a>(names: impl ExactSizeIterator<Item = &'a String>) -> String {
     const SHOWN: usize = 5;
-    let mut shown: Vec<String> = names.iter().take(SHOWN).map(|n| plain(n)).collect();
-    if names.len() > SHOWN {
-        shown.push(format!("{} more", names.len() - SHOWN));
+    let more = names.len().saturating_sub(SHOWN);
+    let mut shown: Vec<String> = names.take(SHOWN).map(|n| plain(n)).collect();
+    if more > 0 {
+        shown.push(format!("{more} more"));
     }
     match shown.split_last() {
         None => "unnamed engines".to_string(),
@@ -486,19 +481,55 @@ fn engine_list(names: &[String]) -> String {
     }
 }
 
-/// What the pull request that submits a manifest tells the review.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PullRequest<'a> {
-    /// A maintainer added the `recheck` label: review listed apps too.
     pub recheck: bool,
-    /// The login of whoever opened it.
     pub author: Option<&'a str>,
+    pub number: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Lists<'a> {
+    pub policy: &'a Policy,
+    pub flagged: &'a [Flagged],
+}
+
+fn new_entries(scanned: &Scanned, app: &App, list: &[Flagged], now: u64, number: Option<u64>) -> Option<String> {
+    let entries: Vec<Flagged> = scanned
+        .flagged
+        .iter()
+        .filter(|(_, s)| !s.clean() && !s.only_defender())
+        .filter(|(_, s)| !list.iter().any(|f| f.sha256.eq_ignore_ascii_case(&s.sha256)))
+        .map(|(name, s)| {
+            Some(Flagged {
+                app: app.id().to_string(),
+                repository: plain(&app.manifest.repository),
+                repo_id: app.meta.repo_id?,
+                owner_id: app.meta.owner_id?,
+                version: app.meta.latest_version.as_deref().map(plain),
+                file: plain(name),
+                sha256: s.sha256.clone(),
+                date: rfc3339(now)[..10].to_string(),
+                pull_request: number?,
+                resolved: None,
+                engines: s.flagged_by.iter().map(|(e, n)| (plain(e), plain(n))).collect(),
+            })
+        })
+        .collect::<Option<_>>()?;
+    if entries.is_empty() {
+        return None;
+    }
+    let text = flagged::to_toml(entries).ok()?;
+    Some(format!(
+        "\n<details><summary>For maintainers: add this to <code>registry/{}</code></summary>\n\n```toml\n{text}```\n\n</details>\n",
+        flagged::FILE
+    ))
 }
 
 pub fn review_one(
     dir: &Path,
     submitted: &Path,
-    policy: &Policy,
+    lists: Lists<'_>,
     vt: Option<&mut dyn Scanner>,
     gh: &mut dyn Lookups,
     now: u64,
@@ -527,7 +558,7 @@ pub fn review_one(
     let why = reason(&manifest, base.as_ref(), pr.recheck)?;
     let added = base.is_none();
     let title = format!("### `{}`\n\n", plain(&manifest.name));
-    let resolved = match enrich(manifest, policy) {
+    let resolved = match enrich(manifest, lists.policy) {
         Ok(Some(r)) => r,
         Ok(None) => return Some(failed("Every recent release is blocked.".into())),
         Err(e) => return Some(failed(e)),
@@ -559,19 +590,29 @@ pub fn review_one(
     let (owner, repo) = app.manifest.github()?;
     let tag = app.meta.latest_version.as_deref();
     let mut checks = vec![provenance(&files, owner, repo, tag, gh)];
-    let mut notes = String::new();
-    if app.new_project() {
+    let scanned = if app.new_project() {
         checks.push(publisher(owner, repo, now, gh));
-        let (check, table) = virustotal_check(&files, vt, now);
-        checks.push(check);
-        notes = table;
+        virustotal_check(&files, vt, now)
     } else {
-        checks.push(Check::new(
+        Scanned::nothing(Check::new(
             VIRUSTOTAL,
             Outcome::Pass,
             "Enough people use it to notice a bad release: no scan needed.",
-        ));
-    }
+        ))
+    };
+    let mut notes = scanned.table.clone();
+    notes.push_str(&new_entries(&scanned, app, lists.flagged, now, pr.number).unwrap_or_default());
+    let submission = Submission {
+        repo_id: app.meta.repo_id,
+        owner_id: app.meta.owner_id,
+        sha256: files
+            .iter()
+            .filter_map(|f| f.sha256.clone())
+            .chain(scanned.sha256.iter().cloned())
+            .collect(),
+    };
+    let detections = scanned.detections();
+    checks.push(flagged::compare(scanned.check, lists.flagged, &submission, &detections));
     let linux = linux_file(&app.manifest, &app.meta.assets).map(|a| FileRef {
         sha256: a
             .digest
@@ -611,7 +652,6 @@ pub fn review_one(
     })
 }
 
-/// VirusTotal's API, paced to its free limit.
 pub struct VirusTotal {
     key: String,
     last: Option<Instant>,
@@ -652,6 +692,7 @@ impl Scanner for VirusTotal {
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_support;
     use super::*;
 
     const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -684,6 +725,13 @@ mod tests {
         fn wait(&mut self) {}
     }
 
+    fn named(engines: &[&str]) -> Detections {
+        engines
+            .iter()
+            .map(|e| (e.to_string(), "Generic.ml".to_string()))
+            .collect()
+    }
+
     fn scan(defender: bool) -> Scan {
         Scan {
             sha256: SHA.into(),
@@ -691,9 +739,9 @@ mod tests {
             engines: 60,
             defender,
             flagged_by: if defender {
-                vec!["Microsoft Defender".into()]
+                named(&["Microsoft Defender"])
             } else {
-                Vec::new()
+                Detections::new()
             },
         }
     }
@@ -734,7 +782,7 @@ mod tests {
             Lookup::Done(Scan {
                 flagged: by.len() as u32,
                 defender,
-                flagged_by: by.iter().map(|s| s.to_string()).collect(),
+                flagged_by: named(by),
                 ..scan(false)
             })
         };
@@ -743,7 +791,8 @@ mod tests {
                 answers: vec![answer],
                 ..FakeVt::default()
             };
-            virustotal_check(&[file(Some(SHA))], Some(&mut vt), 0)
+            let s = virustotal_check(&[file(Some(SHA))], Some(&mut vt), 0);
+            (s.check, s.table)
         };
         let (alone, _) = run(flagged(true, &["Microsoft Defender"]));
         assert_eq!(alone.outcome, Outcome::Human);
@@ -770,10 +819,46 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_file_gets_an_entry_unless_it_is_listed() {
+        const NOW: u64 = 1_797_897_600;
+        let mut app = test_support::app("v1.0.0", Some(1), Some(2), &[]);
+        app.manifest.id = "tool".into();
+        let scanned = |by: &[&str], defender: bool| Scanned {
+            flagged: vec![(
+                "tool-setup.exe".into(),
+                Scan {
+                    flagged: by.len() as u32,
+                    defender,
+                    flagged_by: named(by),
+                    ..scan(false)
+                },
+            )],
+            ..Scanned::nothing(Check::new(VIRUSTOTAL, Outcome::Fail, "x"))
+        };
+        let failed = scanned(&["APEX", "Microsoft Defender"], true);
+        let text = new_entries(&failed, &app, &[], NOW, Some(7)).unwrap();
+        let toml = text.split("```toml\n").nth(1).unwrap().split("```").next().unwrap();
+        let dir = test_support::registry("new-entry", &[]);
+        std::fs::write(dir.join(flagged::FILE), toml).unwrap();
+        let list = flagged::read(&dir).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(flagged::validate(&list), Vec::<String>::new());
+        assert_eq!(list[0].date, "2026-12-22");
+        assert_eq!((list[0].pull_request, list[0].sha256.as_str()), (7, SHA));
+        assert_eq!(list[0].engines, named(&["APEX", "Microsoft Defender"]));
+        assert_eq!(new_entries(&failed, &app, &list, NOW, Some(7)), None);
+        assert_eq!(
+            new_entries(&scanned(&["Microsoft Defender"], true), &app, &[], NOW, Some(7)),
+            None
+        );
+        assert_eq!(new_entries(&scanned(&["A", "B"], false), &app, &[], NOW, Some(7)), None);
+    }
+
+    #[test]
     fn a_long_list_of_engines_is_cut_short() {
         let names: Vec<String> = ["A", "B", "C", "D", "E", "F", "G"].map(String::from).to_vec();
-        assert_eq!(engine_list(&names), "A, B, C, D, E and 2 more");
-        assert_eq!(engine_list(&names[..1]), "A");
+        assert_eq!(engine_list(names.iter()), "A, B, C, D, E and 2 more");
+        assert_eq!(engine_list(names[..1].iter()), "A");
     }
 
     #[test]
@@ -806,6 +891,34 @@ mod tests {
                 .unwrap()
                 .starts_with("Repository changed")
         );
+    }
+
+    #[test]
+    fn a_listed_app_is_reviewed_when_its_download_files_change() {
+        let with = |extra: &str| {
+            let text = format!(
+                "name = \"tool\"\nrepository = \"https://github.com/a/tool\"\n\
+                 alternatives_to = [\"grep\"]\ncategory = \"terminal\"\n{extra}"
+            );
+            Manifest::parse(&text, "tool").unwrap()
+        };
+        let listed = with("[install.windows]\ntype = \"zip\"\nasset_pattern = \"tool-*.zip\"\n");
+        for changed in [
+            "",
+            "[install.windows]\ntype = \"zip\"\nasset_pattern = \"other-*.zip\"\n",
+            "[install.windows]\ntype = \"exe\"\nasset_pattern = \"tool-*.exe\"\n",
+            "[install.windows]\ntype = \"zip\"\nurl = \"https://example.com/tool.zip\"\n",
+            "[install.windows]\ntype = \"zip\"\nasset_pattern = \"tool-*.zip\"\n[install.linux]\ntype = \"deb\"\n",
+        ] {
+            assert_eq!(
+                reason(&with(changed), Some(&listed), false).as_deref(),
+                Some("Listed app, with other download files"),
+                "{changed}"
+            );
+        }
+        let described =
+            with("description = \"Finds text.\"\n[install.windows]\ntype = \"zip\"\nasset_pattern = \"tool-*.zip\"\n");
+        assert_eq!(reason(&described, Some(&listed), false), None);
     }
 
     #[test]
@@ -965,7 +1078,6 @@ mod tests {
         assert!(provenance(&[], "a", "tool", None, &mut gh).outcome == Outcome::Pass);
     }
 
-    /// 2026-12-19T12:00:00Z.
     const NOW: u64 = 1_797_681_600;
 
     #[test]

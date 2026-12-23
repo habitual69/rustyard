@@ -866,6 +866,24 @@ name = "Figma"
 apps = ["Figma"]
 
 [[incumbent]]
+id = "sweet-home-3d"
+name = "Sweet Home 3D"
+aliases = ["SweetHome3D", "SH3D"]
+commands = ["sweethome3d"]
+apps = ["Sweet Home 3D"]
+
+[[incumbent]]
+id = "planner-5d"
+name = "Planner 5D"
+aliases = ["Planner5D"]
+apps = ["Planner 5D", "Planner 5D: AI Home Design"]
+
+[[incumbent]]
+id = "homestyler"
+name = "Homestyler"
+commands = []
+
+[[incumbent]]
 id = "capcut"
 name = "CapCut"
 maker = "ByteDance"
@@ -1162,6 +1180,22 @@ name = "Rhythmbox"
 commands = ["rhythmbox"]
 apps = ["Rhythmbox"]
 os = ["linux"]
+
+[[incumbent]]
+id = "mediamonkey"
+name = "MediaMonkey"
+maker = "Ventis Media"
+aliases = ["Media Monkey"]
+apps = ["MediaMonkey"]
+os = ["windows"]
+
+[[incumbent]]
+id = "windows-media-player"
+name = "Windows Media Player"
+maker = "Microsoft"
+aliases = ["WMP", "Windows Media Player Legacy"]
+apps = ["Windows Media Player", "Windows Media Player Legacy"]
+os = ["windows"]
 
 [[incumbent]]
 id = "mcp-server-memory"
@@ -2224,13 +2258,80 @@ commands = ["steam"]
 apps = ["Steam"]
 
 [[incumbent]]
+id = "hand2note"
+name = "Hand2Note"
+aliases = ["H2N", "Hand2Note 3", "Hand2Note 4"]
+apps = ["Hand2Note", "Hand2Note 4"]
+
+[[incumbent]]
 id = "notion"
 name = "Notion"
 apps = ["Notion"]
+
+[[incumbent]]
+id = "nautilus"
+name = "Nautilus"
+maker = "GNOME"
+aliases = ["Files", "GNOME Files", "GNOME Nautilus"]
+commands = ["nautilus"]
+apps = ["Files", "Nautilus"]
+os = ["linux"]
+
+[[incumbent]]
+id = "dolphin"
+name = "Dolphin"
+maker = "KDE"
+aliases = ["KDE Dolphin"]
+commands = ["dolphin"]
+apps = ["Dolphin"]
+os = ["linux"]
 
 [[incumbent]]
 id = "vinyl"
 name = "Vinyl"
 aliases = ["Vinyl for Mac"]
 apps = ["Vinyl"]
+os = ["macos"]
+
+[[incumbent]]
+id = "gron"
+name = "gron"
+commands = ["gron"]
+
+[[incumbent]]
+id = "komga"
+name = "Komga"
+apps = ["Komga"]
+
+[[incumbent]]
+id = "kavita"
+name = "Kavita"
+
+[[incumbent]]
+id = "bulk-crap-uninstaller"
+name = "Bulk Crap Uninstaller"
+aliases = ["BCUninstaller", "BCU"]
+apps = ["Bulk Crap Uninstaller", "BCUninstaller"]
+os = ["windows"]
+
+[[incumbent]]
+id = "revo-uninstaller"
+name = "Revo Uninstaller"
+maker = "VS Revo Group"
+aliases = ["Revo Uninstaller Free", "Revo Uninstaller Pro", "Revo"]
+apps = ["Revo Uninstaller", "Revo Uninstaller Pro"]
+os = ["windows"]
+
+[[incumbent]]
+id = "geek-uninstaller"
+name = "Geek Uninstaller"
+aliases = ["GeekUninstaller"]
+apps = ["Geek Uninstaller"]
+os = ["windows"]
+
+[[incumbent]]
+id = "popclip"
+name = "PopClip"
+maker = "Pilotmoon Software"
+apps = ["PopClip"]
 os = ["macos"]

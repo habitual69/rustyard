@@ -1,83 +1,14 @@
-//! Registry maintenance tool, run by GitHub Actions (and by maintainers).
-//!
-//!   rustyard-registry validate <registry-dir>
-//!       Offline checks: every manifest parses and validates, ids match file
-//!       names, no duplicate applications, incumbents are well-formed.
-//!
-//!   rustyard-registry build <registry-dir> <out.json> [previous.json] [--full] [--releases] [--sample N] [--compat compat.json]
-//!       Everything `validate` does, plus for each application: confirm the
-//!       repository exists and is mainly Rust, fetch its metadata and newest
-//!       release that is not blocked, check that
-//!       release-asset matching is unambiguous on every target platform, and
-//!       write the compact index clients download.
-//!       Applications whose manifest is the same in `previous.json` are taken
-//!       from there, which saves GitHub's hourly request limit; `--full` looks
-//!       them all up, `--releases` those with a release `previous.json`
-//!       does not offer yet (one request for 50 of them), and `--sample N` also looks up N applications spread
-//!       evenly over the registry, so a change to the lookup code meets real
-//!       releases without the cost of a full build. Every application looked up is compared with
-//!       `previous.json`: one whose repository was re-created or changed owner,
-//!       or whose release files were replaced, stays at its previous entry.
-//!       Those holds go to `alerts.md` next to `out.json`; warnings only to
-//!       the log.
-//!       Applications that are not established (see `policy::established`)
-//!       are marked as new projects, and the file each platform installs is
-//!       checked for a GitHub build attestation; files seen before keep the
-//!       answer they had. Every application gets the Verified build badge
-//!       when its downloaded files came from GitHub Actions in its repository
-//!       (see `verified`). An application that cannot be looked up keeps its
-//!       previous entry, with an alert, unless many fail at once.
-//!
-//!       With `--compat compat.json`, the compatibility tests there that
-//!       describe each offered release go into the index (see `compat`);
-//!       without it, tests already in the index are kept while they still
-//!       describe the offered release.
-//!
-//!   rustyard-registry check <registry-dir> [<id>...]
-//!       Everything `validate` does, plus the online checks of `build` for the
-//!       named applications only. Writes nothing. Pull requests use it so a
-//!       new manifest costs a few API requests instead of a full rebuild.
-//!
-//!   rustyard-registry partials <base-dir> <registry-dir> [<id>...]
-//!       For the named applications, every partial alternative that differs
-//!       from `<base-dir>` must have `notes`, `compared_on` and `checked`.
-//!       Pull requests run it with the base branch's registry. Offline.
-//!
-//!   rustyard-registry suggest <registry-dir> <index.json> [<id>...] [--write | --ignore-claims]
-//!       Drafts claims for the named applications, or every one in the
-//!       index, from the README on their default branch, when it is
-//!       Markdown, and their GitHub topics (see `suggest`), and prints them as TOML with the heading
-//!       each sentence is under. Features an application already has a claim
-//!       for get no draft. `--write` adds the drafts to the end of
-//!       `claims/<id>.toml` and writes nothing for an application whose file
-//!       would then fail the checks. `--ignore-claims` drafts every feature
-//!       as if there were no claims yet, to compare drafts with them; it
-//!       cannot write.
-//!
-//!   rustyard-registry quotes <registry-dir> [<id>...]
-//!       Fetches the evidence of every claim with a quote and checks that the
-//!       quote is on the page, or for an upstream claim on the repository
-//!       itself, that it is one of its topics or in its description. A page
-//!       is read as HTML when it starts as one or its link is not a Markdown
-//!       file. A missing quote or a page that
-//!       is gone (HTTP 404 or 410) fails the check; pages that cannot be
-//!       fetched for another reason are listed apart and do not.
-//!
-//!   rustyard-registry attach <registry-dir> <index.json> <out.json>
-//!       Writes `index.json` with the registry's features and claims in
-//!       place of its own. Offline. CI uses it to test feature search on the
-//!       bundled index, which has none.
-//!
-//! Set GITHUB_TOKEN to avoid the anonymous API rate limit.
-
 use app_check::{before_source, review_files, sandbox_report, verdict};
 use build::{attach, build};
 use claims::{quotes, suggest_claims};
+use fits_main::fits_main;
+use incumbents_added::incumbents_added;
+use published_file::published_file;
 use resolve::check;
 use rustyard_core::policy::{now_secs, rfc3339};
 use std::path::Path;
 use std::process::ExitCode;
-use validate::{features, partials, validate};
+use validate::{partials, print_valid};
 
 #[path = "rustyard-registry/advisories.rs"]
 mod advisories;
@@ -89,14 +20,22 @@ mod audit;
 mod build;
 #[path = "rustyard-registry/claims.rs"]
 mod claims;
+#[path = "rustyard-registry/fits_main.rs"]
+mod fits_main;
+#[path = "rustyard-registry/flagged.rs"]
+mod flagged;
 #[path = "rustyard-registry/icon.rs"]
 mod icon;
+#[path = "rustyard-registry/incumbents_added.rs"]
+mod incumbents_added;
 #[path = "rustyard-registry/json.rs"]
 mod json;
 #[path = "rustyard-registry/new_projects.rs"]
 mod new_projects;
 #[path = "rustyard-registry/new_releases.rs"]
 mod new_releases;
+#[path = "rustyard-registry/published_file.rs"]
+mod published_file;
 #[path = "rustyard-registry/reconcile.rs"]
 mod reconcile;
 #[path = "rustyard-registry/release_files.rs"]
@@ -116,18 +55,7 @@ mod verified;
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-        ["validate", dir] => validate(Path::new(dir)).and_then(|(apps, inc, policy)| {
-            let (features, claims) = features(Path::new(dir), &apps, &inc)?;
-            println!(
-                "{} manifests, {} incumbents, {} blocks, {} features and claims for {} applications are valid.",
-                apps.len(),
-                inc.len(),
-                policy.block.len(),
-                features.len(),
-                claims.len()
-            );
-            Ok(())
-        }),
+        ["validate", dir] => print_valid(Path::new(dir)),
         ["build", dir, out, rest @ ..] => match build_options(rest) {
             Some(o) => build(Path::new(dir), Path::new(out), &o),
             None => Err(vec![
@@ -164,8 +92,11 @@ fn main() -> ExitCode {
         },
         ["quotes", dir, ids @ ..] => quotes(Path::new(dir), ids),
         ["attach", dir, index, out] => attach(Path::new(dir), Path::new(index), Path::new(out)),
+        ["incumbents-added", base, head, apps @ ..] => incumbents_added(Path::new(base), Path::new(head), apps),
+        ["fits-main", pr] => fits_main(pr),
+        ["published-file", name, out] => published_file(name, Path::new(out)).map_err(|e| vec![e]),
         _ => Err(vec![
-            "usage: rustyard-registry validate <dir> | build <dir> <out.json> [previous.json] [--full] [--releases] [--sample N] [--compat compat.json] | check <dir> [<id>...] | review <dir> <out.json> <manifest.toml>... | sandbox <review.json> <runs-dir> <out.json> | before-source <review.json> <parts-dir> <out.json> | verdict <review.json> <parts-dir> <other-files.txt> <out.md> [--auto] | partials <base-dir> <dir> [<id>...] | suggest <dir> <index.json> [<id>...] [--write | --ignore-claims] | quotes <dir> [<id>...] | attach <dir> <index.json> <out.json>"
+            "usage: rustyard-registry validate <dir> | build <dir> <out.json> [previous.json] [--full] [--releases] [--sample N] [--compat compat.json] | check <dir> [<id>...] | review <dir> <out.json> <manifest.toml>... | sandbox <review.json> <runs-dir> <out.json> | before-source <review.json> <parts-dir> <out.json> | verdict <review.json> <parts-dir> <other-files.txt> <out.md> [--auto] | partials <base-dir> <dir> [<id>...] | suggest <dir> <index.json> [<id>...] [--write | --ignore-claims] | quotes <dir> [<id>...] | attach <dir> <index.json> <out.json> | incumbents-added <base.toml> <head.toml> <app.toml>... | fits-main <pull-request> | published-file <name> <out>"
                 .into(),
         ]),
     };

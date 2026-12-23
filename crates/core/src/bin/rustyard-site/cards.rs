@@ -1,5 +1,3 @@
-//! An application's card and the labels on it.
-
 use crate::home::ink;
 use crate::layout::star_count;
 use crate::text::{esc, updated_at};
@@ -9,8 +7,6 @@ use rustyard_core::registry::{App, Index};
 use rustyard_core::version;
 use std::fmt::Write;
 
-/// The app's logo, from the site's own copy (see [`crate::pictures::local_icons`]), or its
-/// first letter.
 pub(super) fn tile(app: &App) -> String {
     match app.meta.icon.as_deref().filter(|u| u.starts_with("/icons/")) {
         Some(url) => format!(
@@ -21,8 +17,7 @@ pub(super) fn tile(app: &App) -> String {
     }
 }
 
-/// The first letter of `name`, where there is no logo to show.
-fn letter_tile(name: &str) -> String {
+pub(super) fn letter_tile(name: &str) -> String {
     let letter: String = name
         .chars()
         .find(|c| c.is_alphanumeric())
@@ -31,7 +26,6 @@ fn letter_tile(name: &str) -> String {
     format!(r#"<span class="tile" aria-hidden="true">{}</span>"#, esc(&letter))
 }
 
-/// What an application replaces, by display name.
 pub(super) fn replaces(index: &Index, app: &App) -> Vec<String> {
     app.manifest
         .alternatives_to
@@ -46,9 +40,6 @@ pub(super) enum Place {
     Page,
 }
 
-/// The labels on an app. The store window leaves out how the app was built
-/// (Verified build, Unverified build, Large repo) and Vulnerable
-/// dependencies: the app's page explains them.
 pub(super) fn flags(app: &App, place: Place) -> String {
     let mut flag = String::new();
     if let Some(note) = app.unofficial_note() {
@@ -102,7 +93,6 @@ pub(super) fn flags(app: &App, place: Place) -> String {
     flag
 }
 
-/// The systems an app runs on, as Rustyard's keys: "windows macos linux".
 fn os_keys(app: &App) -> String {
     Os::ALL
         .iter()
@@ -117,9 +107,6 @@ pub(super) fn card(index: &Index, app: &App) -> String {
     card_replacing(app, &replaces(index, app), direct)
 }
 
-/// A release tag as a card shows it: "v1.2.3" for a plain version, and the
-/// tag as published when it names more than the version, like
-/// "rust-v0.179.0".
 pub(super) fn card_version(tag: &str) -> String {
     let shown = version::display(tag);
     if shown.starts_with(|c: char| c.is_ascii_digit()) {
@@ -129,9 +116,6 @@ pub(super) fn card_version(tag: &str) -> String {
     }
 }
 
-/// A card that says what the app is to `old` in the app's words: "Drop-in
-/// for grep." or "Like VS Code.". crates/site-web swaps the names in `<s>` for
-/// the one a search matched, and the lead with them.
 pub(super) fn card_replacing(app: &App, old: &[String], direct: bool) -> String {
     let (struck, lead) = if direct {
         ("<s>", DROP_IN_LEAD)
@@ -172,8 +156,6 @@ pub(super) fn card_replacing(app: &App, old: &[String], direct: bool) -> String 
 const DROP_IN_LEAD: &str = r#"<span class="lead" title="Same job, same way of working.">Drop-in for </span>"#;
 const SIMILAR_LEAD: &str = r#"<span class="lead" title="Covers much of the same, but works its own way.">Like </span>"#;
 
-/// Unofficial, New project and Verified build
-/// as quiet words beside a card's logo, each explained on hover.
 fn card_labels(app: &App) -> String {
     let labels: String = [
         app.unofficial_note().map(|n| ("Unofficial", n)),
@@ -190,8 +172,6 @@ fn card_labels(app: &App) -> String {
     format!(r#"<span class="notes">{labels}</span>"#)
 }
 
-/// How closely an alternative matches, in the app's words: a drop-in, or
-/// something similar that works its own way.
 pub(super) fn relation_badge(r: Relation) -> &'static str {
     match r {
         Relation::Direct => {
@@ -208,10 +188,10 @@ mod tests {
     use super::*;
     use crate::generate::pages;
     use crate::people::Faces;
+    use crate::requests::Requests;
     use rustyard_core::manifest::Alternative;
     use rustyard_core::registry::bundled;
 
-    /// A card for an app in `category` with `percent` Rust that replaces one program.
     fn card_in(category: Option<&str>, percent: u8, relation: Relation) -> String {
         let mut index = Index::parse(bundled().as_bytes()).unwrap();
         let mut app = index.apps.remove(0);
@@ -280,7 +260,7 @@ mod tests {
         app.meta.new_project = true;
         app.meta.stars = 12;
         app.meta.created_at = Some("2026-11-02T10:00:00Z".into());
-        let pages = pages(&index, &Faces::default());
+        let pages = pages(&index, &Faces::default(), &Requests::default());
         let rustdesk = &pages.iter().find(|(path, _)| path == "apps/rustdesk/").unwrap().1;
         assert!(rustdesk.contains("<span class=\"flag new\""), "{rustdesk}");
         let note = rustdesk
@@ -292,11 +272,11 @@ mod tests {
     #[test]
     fn a_verified_build_is_labelled_on_its_page_and_card() {
         let mut index = Index::parse(bundled().as_bytes()).unwrap();
-        let plain = pages(&index, &Faces::default());
+        let plain = pages(&index, &Faces::default(), &Requests::default());
         assert!(plain.iter().all(|(_, html)| !html.contains("Verified build")));
         let app = index.apps.iter_mut().find(|a| a.id() == "rustdesk").unwrap();
         app.meta.verified_build = Some(true);
-        let pages = pages(&index, &Faces::default());
+        let pages = pages(&index, &Faces::default(), &Requests::default());
         let rustdesk = &pages.iter().find(|(path, _)| path == "apps/rustdesk/").unwrap().1;
         assert!(
             rustdesk.contains("<span class=\"flag ok\" title=\"Verified build: every file"),
@@ -324,7 +304,7 @@ mod tests {
         let app = index.apps.iter_mut().find(|a| a.id() == "rustdesk").unwrap();
         app.meta.verified_build = Some(false);
         app.meta.large_repo = true;
-        let pages = pages(&index, &Faces::default());
+        let pages = pages(&index, &Faces::default(), &Requests::default());
         let rustdesk = &pages.iter().find(|(path, _)| path == "apps/rustdesk/").unwrap().1;
         assert!(
             rustdesk
@@ -353,7 +333,7 @@ mod tests {
         let app = index.app("rustdesk").unwrap();
         assert!(!flags(app, Place::Card).contains("Vulnerable dependencies"));
         assert!(!card(&index, app).contains("Vulnerable dependencies"));
-        let pages = pages(&index, &Faces::default());
+        let pages = pages(&index, &Faces::default(), &Requests::default());
         let rustdesk = &pages.iter().find(|(path, _)| path == "apps/rustdesk/").unwrap().1;
         assert!(rustdesk.contains(">Unverified build</span>"), "{rustdesk}");
         assert!(!rustdesk.contains(">Verified build</span>"));

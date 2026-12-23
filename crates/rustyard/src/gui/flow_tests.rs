@@ -212,6 +212,68 @@ fn a_new_index_looks_for_replaceable_programs_again() {
 }
 
 #[test]
+fn an_app_found_here_can_be_managed_until_it_has_a_receipt() {
+    let (_home, mut app) = opened("present");
+    let id = ids(&app, 1).remove(0);
+    let here = rustyard_core::oxidize::Present {
+        id: id.clone(),
+        manager: Manager::Cargo,
+        package: id.clone(),
+    };
+    let _ = app.update(Message::Planned(id.clone(), Err("made before the scan".into())));
+    let _ = app.update(Message::Present(vec![here]));
+    assert!(app.plans.is_empty(), "an old plan would install a second copy");
+    assert!(app.unmanaged(&id).is_some());
+
+    app.config.star_asked = false;
+    let _ = app.update(Message::Done {
+        run: 0,
+        update: false,
+        installs: vec![(id.clone(), Ok(receipt(&id, &[])))],
+        notes: Vec::new(),
+    });
+    assert!(app.star_offer.is_none(), "Rustyard did not install it");
+    assert!(app.notice.as_ref().unwrap().0.starts_with("Rustyard now manages"));
+
+    app.receipts = vec![receipt(&id, &[])];
+    assert!(app.unmanaged(&id).is_none(), "Rustyard manages it now");
+
+    let _ = app.update(Message::Uninstalled(id.clone(), Ok(String::new())));
+    assert!(app.receipts.is_empty() && app.unmanaged(&id).is_none());
+}
+
+#[test]
+fn with_package_managers_off_a_copy_found_here_is_not_offered() {
+    let (_home, mut app) = opened("present-off");
+    let id = ids(&app, 1).remove(0);
+    let here = rustyard_core::oxidize::Present {
+        id: id.clone(),
+        manager: Manager::Cargo,
+        package: id.clone(),
+    };
+    let _ = app.update(Message::Present(vec![here]));
+    assert!(app.unmanaged(&id).is_some());
+    let app_entry = app.index.app(&id).unwrap().clone();
+    assert!(Rustyard::copy_to_manage(&app.config, None, &app.present, &app_entry).is_some());
+
+    let _ = app.update(Message::UsePackageManagers(false));
+
+    assert!(app.unmanaged(&id).is_none(), "Manage is still offered");
+    let plan = app.planner()(&app_entry);
+    assert!(!plan.is_ok_and(|p| p.adopts()), "it would manage the copy");
+    assert!(
+        Rustyard::copy_to_manage(&app.config, None, &app.present, &app_entry).is_none(),
+        "the planner would ask the package manager about the copy"
+    );
+    assert_eq!(app.update(Message::Scan).units(), 1, "only the programs are looked for");
+    assert_eq!(
+        app.update(Message::UsePackageManagers(true)).units(),
+        1,
+        "turned on again, it asks the package managers"
+    );
+}
+
+#[test]
 fn starting_the_walkthrough_scans_again() {
     let (_home, mut app) = opened("walk-scan");
     app.found = Some(Vec::new());
@@ -237,6 +299,44 @@ fn escape_closes_what_is_on_top() {
     press_escape(&mut app);
     assert!(app.walk.is_none());
     assert!(shortcut(escape(true)).is_none(), "a held key closes one thing");
+}
+
+#[test]
+fn the_mouse_and_keyboard_go_back_unless_something_covers_the_page() {
+    use iced::keyboard::{Event, Key, Location, Modifiers, key};
+    use iced::mouse::{Button, Event::ButtonPressed};
+    let alt_left = Event::KeyPressed {
+        key: Key::Named(key::Named::ArrowLeft),
+        modified_key: Key::Named(key::Named::ArrowLeft),
+        physical_key: key::Physical::Code(key::Code::ArrowLeft),
+        location: Location::Standard,
+        modifiers: Modifiers::ALT,
+        text: None,
+        repeat: false,
+    };
+    let mouse = |button| {
+        mouse_shortcut(
+            iced::Event::Mouse(ButtonPressed(button)),
+            iced::event::Status::Ignored,
+            iced::window::Id::unique(),
+        )
+    };
+    assert!(mouse(Button::Left).is_none());
+
+    let (_home, mut app) = opened("back-shortcuts");
+    let id = ids(&app, 1).remove(0);
+    for back in [mouse(Button::Back), shortcut(alt_left)] {
+        let back = back.expect("it goes back");
+        app.receipts = vec![receipt(&id, &[])];
+        let _ = app.update(Message::Open(id.clone()));
+        let _ = app.update(Message::AskUninstall(id.clone()));
+        let _ = app.update(back.clone());
+        assert!(app.detail.is_some() && app.dialog.is_some());
+        let _ = app.update(Message::Cancel);
+        let _ = app.update(back.clone());
+        assert!(app.detail.is_none());
+        assert_eq!(app.update(back).units(), 0, "a list keeps its place");
+    }
 }
 
 #[test]
@@ -291,6 +391,44 @@ fn an_app_being_updated_cannot_be_removed_at_the_same_time() {
 }
 
 #[test]
+fn an_app_rustyard_stops_managing_leaves_my_apps() {
+    let (_home, mut app) = opened("stop-managing");
+    let id = ids(&app, 1).remove(0);
+    let r = Receipt {
+        method: Method::Package {
+            manager: Manager::Homebrew,
+            package: "--bad".into(),
+            installed_by: Some(receipts::InstalledBy::User),
+        },
+        ..receipt(&id, &[])
+    };
+    receipts::save(&app.paths, &r).unwrap();
+    app.receipts = vec![r.clone()];
+    app.busy.insert(id.clone(), "Updating…");
+    assert_eq!(
+        app.update(Message::StopManaging(id.clone())).units(),
+        0,
+        "not while it updates"
+    );
+    app.busy.clear();
+    assert!(app.update(Message::StopManaging(id.clone())).units() > 0);
+    assert!(app.busy.contains_key(&id));
+    let said = install::stop_managing(&r, &app.paths).map_err(|e| e.to_string());
+    let _ = app.update(Message::Unmanaged(id.clone(), said));
+    assert!(app.receipts.is_empty() && app.busy.is_empty());
+    assert_eq!(
+        app.unmanaged(&id).map(|p| p.manager),
+        Some(Manager::Homebrew),
+        "still on this computer, also when no scan has seen it"
+    );
+    assert!(
+        app.notice
+            .as_ref()
+            .is_some_and(|(m, error)| m.contains("no longer manages") && !error)
+    );
+}
+
+#[test]
 fn a_question_waits_until_the_progress_window_is_closed() {
     let (_home, mut app) = opened("after-run");
     let two = ids(&app, 2);
@@ -304,4 +442,28 @@ fn a_question_waits_until_the_progress_window_is_closed() {
     assert!(app.dialog.is_none(), "no question lands under the mouse");
     let _ = app.update(Message::HideRun);
     assert_eq!(asked(&app), Some(two[1].as_str()));
+}
+
+#[test]
+fn managing_a_copy_stops_when_its_manager_gives_no_answer() {
+    let (_home, app) = opened("present-no-answer");
+    let id = ids(&app, 1).remove(0);
+    let entry = app.index.app(&id).unwrap().clone();
+    let here = rustyard_core::oxidize::Present {
+        id: id.clone(),
+        manager: Manager::Cargo,
+        package: id.clone(),
+    };
+
+    let stopped = Rustyard::manage_or_stop(&entry, &here, Err(rustyard_core::pkgmgr::TimedOut), &[]);
+    let e = stopped.expect("it stops").unwrap_err();
+    assert!(e.contains("Cargo gave no answer"), "{e}");
+    assert!(!e.contains("no longer installed"), "{e}");
+    assert!(Rustyard::manage_or_stop(&entry, &here, Ok(false), &[]).is_none());
+    assert!(
+        Rustyard::manage_or_stop(&entry, &here, Ok(true), &[])
+            .expect("it manages")
+            .unwrap()
+            .adopts()
+    );
 }

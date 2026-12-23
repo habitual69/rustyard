@@ -1,12 +1,9 @@
-//! Package managers Rustyard can delegate to when they are already
-//! installed. Commands are fixed templates; the only variable part is the
-//! package name, which is validated and passed as a single argument
-//! without a shell.
-
 use crate::platform::Os;
 use crate::{Result, bail};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -165,15 +162,14 @@ impl Manager {
             .collect()
     }
 
-    /// System package managers need root; Rustyard asks through polkit's
-    /// `pkexec`, which shows the desktop's own authentication dialog.
+    // EXTERNAL: these need root, and polkit's `pkexec` asks for the password in the desktop's own dialog.
     pub fn needs_pkexec(self) -> bool {
         matches!(self, Manager::Apt | Manager::Dnf | Manager::Pacman)
     }
 
-    /// Whether the manager on this computer knows the package, as far as it
-    /// can tell without the network. Distributions carry different packages,
-    /// and Flatpak only reaches Flathub when it has been set up.
+    /// Whether the manager on this computer knows the package, as far as it can
+    /// tell without the network.
+    // EXTERNAL: distributions carry different packages, and Flatpak only reaches Flathub when it has been set up.
     pub fn offers(self, pkg: &str) -> bool {
         match self {
             Manager::Apt => query("apt-cache", &["show", pkg]).is_some(),
@@ -184,25 +180,87 @@ impl Manager {
         }
     }
 
-    /// Whether the package is already on this computer. Installing it again
-    /// could upgrade something the user set up without Rustyard, and
-    /// uninstalling it later would remove it.
-    pub fn has_installed(self, pkg: &str) -> bool {
-        match self {
-            Manager::Winget => query("winget", &["list", "--exact", "--source", "winget", "--id", pkg]).is_some(),
-            Manager::Scoop => std::env::var_os("SCOOP")
-                .map(PathBuf::from)
-                .or_else(|| Some(dirs::home_dir()?.join("scoop")))
-                .is_some_and(|s| s.join("apps").join(pkg).exists()),
-            Manager::Homebrew => query("brew", &["list", "--formula", pkg]).is_some(),
-            Manager::HomebrewCask => query("brew", &["list", "--cask", pkg]).is_some(),
-            Manager::Flatpak => query("flatpak", &["info", pkg]).is_some(),
-            Manager::Apt => query("dpkg-query", &["-W", "-f=${Status}", pkg])
+    /// Whether this computer has `pkg` from this manager, or [`TimedOut`] when
+    /// the manager gave no answer within [`QUESTION_LIMIT`].
+    pub fn has_installed(self, pkg: &str) -> std::result::Result<bool, TimedOut> {
+        Ok(match self {
+            Manager::Winget => {
+                query_in_time("winget", &["list", "--exact", "--source", "winget", "--id", pkg])?.is_some()
+            }
+            Manager::Scoop => scoop_has(pkg),
+            Manager::Homebrew => query_in_time("brew", &["list", "--formula", pkg])?.is_some(),
+            Manager::HomebrewCask => query_in_time("brew", &["list", "--cask", pkg])?.is_some(),
+            Manager::Flatpak => query_in_time("flatpak", &["info", pkg])?.is_some(),
+            Manager::Apt => query_in_time("dpkg-query", &["-W", "-f=${Status}", pkg])?
                 .is_some_and(|status| status.ends_with(" ok installed")),
-            Manager::Dnf => query("rpm", &["-q", pkg]).is_some(),
-            Manager::Pacman => query("pacman", &["-Q", pkg]).is_some(),
-            Manager::CargoBinstall | Manager::Cargo => query("cargo", &["install", "--list"])
+            Manager::Dnf => query_in_time("rpm", &["-q", pkg])?.is_some(),
+            Manager::Pacman => query_in_time("pacman", &["-Q", pkg])?.is_some(),
+            Manager::CargoBinstall | Manager::Cargo => query_in_time("cargo", &["install", "--list"])?
                 .is_some_and(|list| list.lines().any(|l| l.split(" v").next() == Some(pkg))),
+        })
+    }
+
+    /// Those of `pkgs` that are already on this computer. Asks once for them
+    /// all: [`Manager::has_installed`] can take a second for each. A manager
+    /// that gives no answer in time is [`TimedOut`].
+    pub fn installed_of<'a>(self, pkgs: &[&'a str]) -> std::result::Result<Vec<&'a str>, TimedOut> {
+        let (program, args): (&str, &[&str]) = match self {
+            Manager::Scoop => return Ok(pkgs.iter().copied().filter(|p| scoop_has(p)).collect()),
+            Manager::Winget => ("winget", &["list", "--source", "winget", "--disable-interactivity"]),
+            Manager::Homebrew => ("brew", &["list", "--formula", "--full-name"]),
+            Manager::HomebrewCask => ("brew", &["list", "--cask", "--full-name"]),
+            Manager::Flatpak => ("flatpak", &["list", "--app", "--columns=application"]),
+            Manager::Apt => ("dpkg-query", &["-W", "-f=${Package} ${Status}\n"]),
+            Manager::Dnf => ("rpm", &["-qa", "--qf", "%{NAME}\n"]),
+            Manager::Pacman => ("pacman", &["-Qq"]),
+            Manager::CargoBinstall | Manager::Cargo => ("cargo", &["install", "--list"]),
+        };
+        let out = query_in_time(program, args)?.unwrap_or_default();
+        self.listed(&out, pkgs, |p| self.has_installed(p))
+    }
+
+    fn listed<'a>(
+        self,
+        out: &str,
+        pkgs: &[&'a str],
+        confirm: impl Fn(&str) -> std::result::Result<bool, TimedOut>,
+    ) -> std::result::Result<Vec<&'a str>, TimedOut> {
+        let have = self.parse_list(out);
+        // EXTERNAL: WinGet can cut a long id to fit its table. The mark it ends with is
+        // not always readable in the console's encoding.
+        let cut: Vec<&str> = have
+            .iter()
+            .filter(|_| self == Manager::Winget)
+            .filter_map(|w| w.strip_suffix(['\u{2026}', '\u{fffd}']))
+            .filter(|start| !start.is_empty())
+            .collect();
+        let mut found = Vec::new();
+        for p in pkgs.iter().copied() {
+            if have.contains(p) || (cut.iter().any(|start| p.starts_with(start)) && confirm(p)?) {
+                found.push(p);
+            }
+        }
+        Ok(found)
+    }
+
+    fn parse_list(self, out: &str) -> HashSet<&str> {
+        match self {
+            // EXTERNAL: WinGet prints a table: Name, Id, Version, ... The name can have spaces; the id cannot.
+            Manager::Winget => out.split_whitespace().collect(),
+            // EXTERNAL: APT can keep a removed package in the list for its settings.
+            Manager::Apt => out
+                .lines()
+                .filter(|l| l.ends_with(" ok installed"))
+                .filter_map(|l| l.split(' ').next())
+                .collect(),
+            // EXTERNAL: Cargo prints `tool v1.0.0 (C:\src\tool):` for what was built from a folder or a repository, and
+            // an update would put the published crate over it.
+            Manager::CargoBinstall | Manager::Cargo => out
+                .lines()
+                .filter(|l| !l.contains('('))
+                .filter_map(|l| Some(l.split_once(" v")?.0))
+                .collect(),
+            _ => out.lines().map(str::trim).collect(),
         }
     }
 
@@ -230,12 +288,11 @@ impl Manager {
             (Manager::Dnf, Install) => &["install", "-y"],
             (Manager::Dnf, Update) => &["upgrade", "-y"],
             (Manager::Dnf, Remove) => &["remove", "-y"],
-            // Without `-y`: refreshing the database alone would be a partial upgrade.
+            // EXTERNAL: with `-y`, pacman would refresh the database alone, which is a partial upgrade.
             (Manager::Pacman, Install | Update) => &["-S", "--noconfirm", "--needed"],
             (Manager::Pacman, Remove) => &["-R", "--noconfirm"],
-            // Both build or fetch only what is newer than the installed one.
-            // cargo-binstall would otherwise compile from source when it finds
-            // no prebuilt file; that is Cargo's route, which says so.
+            // EXTERNAL: both fetch or build only what is newer than the installed version. cargo-binstall compiles from source
+            // when it finds no prebuilt file, unless that strategy is disabled.
             (Manager::CargoBinstall, Install | Update) => &["--no-confirm", "--disable-strategies", "compile"],
             (Manager::Cargo, Install | Update) => &["install", "--locked"],
             (Manager::CargoBinstall | Manager::Cargo, Remove) => &["uninstall"],
@@ -261,7 +318,7 @@ impl Manager {
         if !crate::manifest::is_valid_package(pkg) {
             bail!("invalid package name `{pkg}`");
         }
-        // cargo-binstall installs are removed with `cargo uninstall`.
+        // EXTERNAL: what cargo-binstall installs is removed with `cargo uninstall`.
         let program = if task == Task::Remove && self == Manager::CargoBinstall {
             "cargo"
         } else {
@@ -287,6 +344,77 @@ impl Manager {
 }
 
 impl Manager {
+    /// An error if removing `pkg` would also remove packages that need it, or
+    /// if the manager cannot say.
+    // EXTERNAL: with `-y`, APT and DNF remove those without asking. The other managers refuse by themselves or have none.
+    pub fn check_removal(self, pkg: &str) -> Result<()> {
+        let (program, args): (_, &[&str]) = match self {
+            Manager::Apt => ("apt-get", &["-s", "remove", "-y", pkg]),
+            // EXTERNAL: `dnf remove --assumeno` needs root on some systems; this does not.
+            Manager::Dnf => ("rpm", &["-e", "--test", pkg]),
+            _ => return Ok(()),
+        };
+        let label = self.label();
+        let by_hand = format!("`sudo {} remove {pkg}`", self.program());
+        let others = ask(program, args)
+            .and_then(|answer| self.parse_also_removed(pkg, &answer))
+            .ok_or_else(|| {
+                crate::Error::new(format!(
+                    "Rustyard could not check what {label} would remove along with `{pkg}`. Nothing was removed. \
+                     To see it and decide yourself, run {by_hand} in a terminal."
+                ))
+            })?;
+        if others.is_empty() {
+            return Ok(());
+        }
+        bail!(
+            "{label} would also remove packages that need `{pkg}`: {}. Nothing was removed. \
+             To remove them all, run {by_hand} in a terminal.",
+            others.join(", ")
+        );
+    }
+
+    fn parse_also_removed(self, pkg: &str, answer: &Answer) -> Option<Vec<String>> {
+        let mut others: Vec<String> = match self {
+            Manager::Apt if answer.success => answer
+                .stdout
+                .lines()
+                .filter_map(|l| l.strip_prefix("Remv ").or_else(|| l.strip_prefix("Purg ")))
+                .filter_map(|l| l.split_whitespace().next())
+                .filter(|name| name.split(':').next() != Some(pkg))
+                .map(str::to_string)
+                .collect(),
+            Manager::Dnf if answer.success => Vec::new(),
+            Manager::Dnf => {
+                let gone = format!("package {pkg} is not installed");
+                if answer.stderr.lines().any(|l| l.ends_with(&gone)) {
+                    return Some(Vec::new());
+                }
+                let needed_by: Vec<String> = answer
+                    .stderr
+                    .lines()
+                    .filter_map(|l| l.split_once(" is needed by (installed) "))
+                    .filter_map(|(_, package)| package.trim().rsplitn(3, '-').last())
+                    .map(str::to_string)
+                    .collect();
+                if needed_by.is_empty() {
+                    return None;
+                }
+                needed_by
+            }
+            _ => return None,
+        };
+        others.sort();
+        others.dedup();
+        Some(others)
+    }
+
+    /// The version still installed after `pkg` was removed. Homebrew removes
+    /// only the newest one when it was told to keep old versions.
+    pub fn version_left_behind(self, pkg: &str) -> Option<String> {
+        (self == Manager::Homebrew).then(|| self.installed_version(pkg))?
+    }
+
     /// The version of `pkg` this manager has installed, as the project
     /// numbers it. `None` when it cannot tell.
     pub fn installed_version(self, pkg: &str) -> Option<String> {
@@ -327,7 +455,7 @@ impl Manager {
     }
 
     fn parse_installed(self, pkg: &str, out: &str) -> Option<String> {
-        // `tap/name` and `bucket/name` are listed by the name alone.
+        // EXTERNAL: Homebrew and Scoop list `tap/name` and `bucket/name` by the name alone.
         let name = pkg.rsplit('/').next().unwrap_or(pkg);
         fn after<'a>(line: &'a str, name: &str) -> Option<std::str::SplitWhitespace<'a>> {
             let mut words = line.split_whitespace();
@@ -338,18 +466,17 @@ impl Manager {
         }
         let row = |line| after(line, name);
         let raw = match self {
-            // Several kegs can be installed; the last is the newest.
+            // EXTERNAL: Homebrew lists every installed version of a package on one line, the newest last.
             Manager::Homebrew | Manager::HomebrewCask => out.lines().find_map(row)?.last()?,
             Manager::Scoop | Manager::Pacman => out.lines().find_map(row)?.next()?,
-            // A table: Name, Id, Version, ... The name can have spaces; the
-            // id cannot, and the version follows it.
+            // EXTERNAL: WinGet prints a table: Name, Id, Version, ... The name can have spaces; the id cannot.
             Manager::Winget => out.lines().find_map(|l| {
                 let mut words = l.split_whitespace().skip_while(|w| !w.eq_ignore_ascii_case(pkg));
                 words.next().and(words.next())
             })?,
             Manager::Flatpak => out.lines().find_map(|l| l.trim().strip_prefix("Version:"))?,
             Manager::Apt | Manager::Dnf => out,
-            // `ripgrep v14.1.1:` or `tool v1.0.0 (https://…):`
+            // EXTERNAL: Cargo prints `ripgrep v14.1.1:` or `tool v1.0.0 (https://…):`.
             Manager::Cargo | Manager::CargoBinstall => out.lines().find_map(|l| row(l)?.next())?.trim_end_matches(':'),
         };
         let v = upstream(self, raw.trim());
@@ -357,9 +484,8 @@ impl Manager {
     }
 }
 
-/// A packaged version without what the packaging adds: an epoch (`1:`), a
-/// Debian or Arch revision (`-1ubuntu2`), a Homebrew revision (`_1`) or a
-/// cask's build after the comma. Left on, these read as pre-releases.
+// EXTERNAL: packaging adds an epoch (`1:`), a Debian or Arch revision (`-1ubuntu2`), a Homebrew revision (`_1`) or a
+// cask's build after a comma.
 fn upstream(manager: Manager, v: &str) -> &str {
     let v = match v.split_once(':') {
         Some((epoch, rest)) if !epoch.is_empty() && epoch.bytes().all(|b| b.is_ascii_digit()) => rest,
@@ -376,10 +502,8 @@ fn upstream(manager: Manager, v: &str) -> &str {
     }
 }
 
-/// Where a command Rustyard runs reads its input and writes its output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Streams {
-    /// Rustyard's own, such as the terminal it runs in.
     Inherit,
     /// No input, and output on Rustyard's stderr, so that its stdout carries
     /// only what Rustyard writes there, like `rustyard mcp`'s messages.
@@ -455,27 +579,98 @@ impl CommandLine {
     }
 }
 
-/// `winget upgrade` reports "no newer version" as a failure (0x8A15002B).
+// EXTERNAL: `winget upgrade` reports "no newer version" as a failure, 0x8A15002B.
 pub(crate) fn nothing_newer(args: &[String], code: Option<i32>) -> bool {
     args.first().is_some_and(|a| a == "upgrade") && code == Some(0x8A15_002B_u32 as i32)
 }
 
-/// Ask a manager something. Its answer, or `None` if that is no, an error, or
-/// the program is missing. Changes nothing and shows no window.
+/// How long a question to a package manager may take. `winget list` answers
+/// in a few seconds, and in about 15 when it first refreshes its catalog; a
+/// WinGet that waits for its own update or another winget's lock answers
+/// never. Installs, updates and removals have no limit: they can take long.
+pub const QUESTION_LIMIT: Duration = Duration::from_secs(30);
+
+/// A manager gave no answer within [`QUESTION_LIMIT`], and was ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimedOut;
+
+fn scoop_has(pkg: &str) -> bool {
+    std::env::var_os("SCOOP")
+        .map(PathBuf::from)
+        .or_else(|| Some(dirs::home_dir()?.join("scoop")))
+        .is_some_and(|s| s.join("apps").join(pkg).exists())
+}
+
 fn query(program: &str, args: &[&str]) -> Option<String> {
+    query_in_time(program, args).ok().flatten()
+}
+
+fn query_in_time(program: &str, args: &[&str]) -> std::result::Result<Option<String>, TimedOut> {
+    match quiet(program, args) {
+        Some(mut cmd) => answer_within(&mut cmd, QUESTION_LIMIT),
+        None => Ok(None),
+    }
+}
+
+fn answer_within(cmd: &mut Command, limit: Duration) -> std::result::Result<Option<String>, TimedOut> {
+    let deadline = Instant::now() + limit;
+    let Ok(mut child) = cmd
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return Ok(None);
+    };
+    let mut stdout = child.stdout.take();
+    let (sent, read) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        if let Some(s) = stdout.as_mut() {
+            let _ = std::io::Read::read_to_end(s, &mut out);
+        }
+        let _ = sent.send(out);
+    });
+    let out = read.recv_timeout(limit);
+    loop {
+        match (&out, child.try_wait()) {
+            (Ok(out), Ok(Some(status))) => {
+                return Ok(status.success().then(|| String::from_utf8_lossy(out).into_owned()));
+            }
+            (Ok(_), Ok(None)) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            (Ok(_), Err(_)) => return Ok(None),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(TimedOut);
+            }
+        }
+    }
+}
+
+struct Answer {
+    success: bool,
+    stdout: String,
+    stderr: String,
+}
+
+fn ask(program: &str, args: &[&str]) -> Option<Answer> {
+    let out = quiet(program, args)?.env("LC_ALL", "C").output().ok()?;
+    Some(Answer {
+        success: out.status.success(),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    })
+}
+
+fn quiet(program: &str, args: &[&str]) -> Option<Command> {
     let mut cmd = Command::new(which(program)?);
-    cmd.args(args)
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+    cmd.args(args).stdin(std::process::Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(crate::platform::CREATE_NO_WINDOW);
     }
-    let out = cmd.output().ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    Some(cmd)
 }
 
 /// Find an executable on PATH, honouring PATHEXT on Windows.
@@ -496,7 +691,6 @@ pub fn which(name: &str) -> Option<PathBuf> {
     None
 }
 
-/// What a command's file name may end in, in order of preference.
 pub(crate) fn extensions() -> Vec<String> {
     if cfg!(windows) {
         std::env::var("PATHEXT")
@@ -526,6 +720,53 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "a helper process"]
+    fn hangs() {
+        let Some(mark) = std::env::var_os("RUSTYARD_TEST_HANGS") else {
+            return;
+        };
+        std::thread::sleep(std::time::Duration::from_secs(8));
+        std::fs::write(mark, "still running").unwrap();
+    }
+
+    fn hanging(mark: &std::path::Path) -> Command {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", "pkgmgr::tests::hangs", "--ignored", "--nocapture"])
+            .env("RUSTYARD_TEST_HANGS", mark)
+            .stdin(std::process::Stdio::null());
+        cmd
+    }
+
+    #[test]
+    fn a_question_that_takes_too_long_is_given_up() {
+        let dir = crate::archive::tests::temp_dir("pkgmgr-hangs");
+        let mark = dir.join("mark");
+
+        let started = std::time::Instant::now();
+        let answer = answer_within(&mut hanging(&mark), std::time::Duration::from_millis(500));
+        let took = started.elapsed();
+        std::thread::sleep(std::time::Duration::from_millis(8500));
+
+        let ran_on = mark.exists();
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(answer, Err(TimedOut));
+        assert!(took < std::time::Duration::from_secs(6), "{took:?}");
+        assert!(!ran_on, "the process it started was not ended");
+    }
+
+    #[test]
+    fn a_question_answered_in_time_is_read() {
+        let dir = crate::archive::tests::temp_dir("pkgmgr-quick");
+        let mut quick = hanging(&dir.join("mark"));
+        quick.env_remove("RUSTYARD_TEST_HANGS");
+
+        let answer = answer_within(&mut quick, std::time::Duration::from_secs(60));
+
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(answer.unwrap().unwrap().contains("1 passed"));
+    }
+
+    #[test]
     fn keys_round_trip() {
         for m in Manager::ALL {
             assert_eq!(Manager::from_key(m.key()), Some(m));
@@ -543,6 +784,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn reads_what_a_removal_takes_along() {
+        let read = |m: Manager, pkg: &str, success: bool, stdout: &str, stderr: &str| {
+            let answer = Answer {
+                success,
+                stdout: stdout.into(),
+                stderr: stderr.into(),
+            };
+            m.parse_also_removed(pkg, &answer)
+        };
+        let names = |list: &[&str]| Some(list.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+
+        let apt = |pkg, out| read(Manager::Apt, pkg, true, out, "");
+        let git = "The following packages were automatically installed and are no longer required:\n  git-man less\n\
+                   The following packages will be REMOVED:\n  git git-lfs\n\
+                   0 upgraded, 0 newly installed, 2 to remove and 0 not upgraded.\n\
+                   Remv git-lfs [3.6.1-1+deb13u1]\nRemv git [1:2.47.3-0+deb13u1]\n";
+        assert_eq!(apt("git", git), names(&["git-lfs"]));
+        assert_eq!(apt("ripgrep", "Remv ripgrep [14.1.1-1+b4]\n"), names(&[]));
+        assert_eq!(apt("steam", "Purg steam:i386 [1.0]\n"), names(&[]));
+        assert_eq!(
+            apt("fzf", "Package 'fzf' is not installed, so not removed\n"),
+            names(&[])
+        );
+        let unknown = "E: Unable to locate package tool\n";
+        assert_eq!(read(Manager::Apt, "tool", false, "", unknown), None);
+
+        let dnf = |pkg, err| read(Manager::Dnf, pkg, false, "", err);
+        assert_eq!(read(Manager::Dnf, "tree", true, "", ""), names(&[]));
+        let core = "error: Failed dependencies:\n\
+                    \tgit-core = 2.56.1-1.fc45 is needed by (installed) git-core-doc-2.56.1-1.fc45.noarch\n\
+                    \tgit-core = 2.56.1-1.fc45 is needed by (installed) git-2.56.1-1.fc45.aarch64\n\
+                    \tgit-core >= 1.8.5 is needed by (installed) git-lfs-3.7.1-6.fc45.aarch64\n\
+                    \tgit-core is needed by (installed) git-lfs-3.7.1-6.fc45.aarch64\n";
+        assert_eq!(dnf("git-core", core), names(&["git", "git-core-doc", "git-lfs"]));
+        assert_eq!(dnf("tool", "error: package tool is not installed\n"), names(&[]));
+        assert_eq!(dnf("tool", "error: cannot open Packages database\n"), None);
     }
 
     #[test]
@@ -579,6 +859,48 @@ mod tests {
         assert_eq!(read(Cargo, "rustyard", cargo).as_deref(), Some("v0.5.0"));
         assert_eq!(read(Cargo, "ripgrep", cargo), None);
         assert_eq!(read(Homebrew, "ripgrep", "Error: No such keg"), None);
+    }
+
+    #[test]
+    fn reads_what_is_installed() {
+        use Manager::*;
+        let has = |m: Manager, pkg: &str, out: &str| m.parse_list(out).contains(pkg);
+        let winget = "Name          Id          Version Source\n----------------------------------\nZed Editor    Zed.Zed     0.170.4 winget\n";
+        assert!(has(Winget, "Zed.Zed", winget));
+        assert!(!has(Winget, "Zed.Zed.Preview", winget) && !has(Winget, "Zed.Ze", winget));
+        let cargo = "bat v0.24.0:\n    bat\n    batcat\nmine v0.5.0 (C:\\src\\mine):\n    mine\n";
+        assert!(has(Cargo, "bat", cargo));
+        assert!(!has(Cargo, "batcat", cargo), "a program, not a crate");
+        assert!(!has(Cargo, "mine", cargo), "built from a folder");
+        let apt = "fish install ok installed\nbat deinstall ok config-files\n";
+        assert!(has(Apt, "fish", apt) && !has(Apt, "bat", apt));
+        let brew = "ripgrep\nsomeone/tap/tool\n";
+        assert!(has(Homebrew, "someone/tap/tool", brew) && !has(Homebrew, "tool", brew));
+    }
+
+    #[test]
+    fn an_id_winget_cut_off_is_asked_for_by_itself() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let confirm = |p: &str| {
+            asked.borrow_mut().push(p.to_string());
+            Ok(p == "BurntSushi.ripgrep.MSVC")
+        };
+        let out = "Name     Id                 Version Source\n\
+                   ------------------------------------------\n\
+                   RipGrep\u{2026} BurntSushi.ripgre\u{2026} 15.1.0  winget\n\
+                   \u{2026}        Zed.Zed            0.170.4 winget\n";
+        let pkgs = [
+            "BurntSushi.ripgrep.MSVC",
+            "BurntSushi.ripgrep.GNU",
+            "Zed.Zed",
+            "astral-sh.uv",
+        ];
+        assert_eq!(
+            Manager::Winget.listed(out, &pkgs, confirm),
+            Ok(vec!["BurntSushi.ripgrep.MSVC", "Zed.Zed"])
+        );
+        assert_eq!(*asked.borrow(), ["BurntSushi.ripgrep.MSVC", "BurntSushi.ripgrep.GNU"]);
+        assert_eq!(Manager::Winget.listed(out, &pkgs, |_| Err(TimedOut)), Err(TimedOut));
     }
 
     #[test]

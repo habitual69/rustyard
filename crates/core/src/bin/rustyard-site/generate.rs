@@ -1,6 +1,3 @@
-//! Writes every file of the site to the output folder: the pages, the data
-//! files, the pictures and the browser code.
-
 use crate::about::{about_page, agents_page, signing_page, why_page};
 use crate::alternatives::{alternatives_index, alternatives_page};
 use crate::app_page::app_page;
@@ -10,17 +7,15 @@ use crate::home::home;
 use crate::layout::{layout, with_script};
 use crate::people::{Faces, contributor_files, local_faces};
 use crate::pictures::{LOGO_NOTICES, local_icons, program_logos};
-use crate::rustyard::{DISCORD_INVITE, SITE};
+use crate::requests::{self, Requests, requests_page};
+use crate::rustyard::{DISCORD_REDIRECT_TARGET, SITE};
 use crate::star_chart::{own_star_times, star_chart_files, unix_now};
 use crate::static_files::{FILES, GOOGLE_VERIFICATION, stylesheet, versioned};
 use rustyard_core::registry::Index;
 use std::fmt::Write;
 use std::path::Path;
 
-/// `web` is the folder `cargo xtask site-web` wrote the site's browser code
-/// to (crates/site-web). Without it the pages run only site/theme.js.
 pub(super) fn build(index: &Path, out: &Path, web: Option<&Path>) -> rustyard_core::Result<usize> {
-    // Before anything is written: no website with a logo that may not be on it.
     let logos = program_logos().as_ref().map_err(Clone::clone)?;
     let raw = std::fs::read(index)?;
     let mut index = Index::parse(&raw)?;
@@ -29,10 +24,9 @@ pub(super) fn build(index: &Path, out: &Path, web: Option<&Path>) -> rustyard_co
         std::fs::create_dir_all(file.parent().expect("API files are in a folder"))?;
         std::fs::write(file, bytes)?;
     }
-    // After the API files, which keep the registry's own logo addresses.
     local_icons(&mut index, out)?;
     let faces = local_faces(out);
-    let mut pages = pages(&index, &faces);
+    let mut pages = pages(&index, &faces, &Requests::read());
     let mut not_found = not_found();
     let scripts = match web {
         Some(dir) => Some([script(dir, out, "site")?, script(dir, out, "home")?]),
@@ -66,8 +60,7 @@ pub(super) fn build(index: &Path, out: &Path, web: Option<&Path>) -> rustyard_co
         GOOGLE_VERIFICATION,
         ("logo.png", include_bytes!("../../../../rustyard/assets/logo-256.png")),
         ("favicon.png", include_bytes!("../../../../rustyard/assets/logo-64.png")),
-        // Asked for by address, without reading the page: browsers, bookmarks
-        // and search engines want /favicon.ico, iPhones /apple-touch-icon.png.
+        // EXTERNAL: Browsers and search engines ask for /favicon.ico, and iPhones for /apple-touch-icon.png, without reading the page.
         ("favicon.ico", include_bytes!("../../../../../site/favicon.ico")),
         (
             "apple-touch-icon.png",
@@ -91,7 +84,7 @@ pub(super) fn build(index: &Path, out: &Path, web: Option<&Path>) -> rustyard_co
     Ok(pages.len())
 }
 
-/// GitHub Pages cannot answer with a redirect, so the page itself does it.
+// EXTERNAL: GitHub Pages cannot answer with a redirect.
 fn discord_redirect() -> String {
     format!(
         r#"<!doctype html>
@@ -99,12 +92,12 @@ fn discord_redirect() -> String {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="refresh" content="0; url={DISCORD_INVITE}">
+<meta http-equiv="refresh" content="0; url={DISCORD_REDIRECT_TARGET}">
 <meta name="robots" content="noindex">
 <meta name="referrer" content="no-referrer">
 <title>Rustyard on Discord</title>
 </head>
-<body><p><a href="{DISCORD_INVITE}">Join the Rustyard Discord</a></p></body>
+<body><p><a href="{DISCORD_REDIRECT_TARGET}">Join the Rustyard Discord</a></p></body>
 </html>
 "#
     )
@@ -121,10 +114,6 @@ fn sitemap(pages: &[(String, String)]) -> String {
     map
 }
 
-/// Copies the `name` build of crates/site-web from `dir` to the site, and
-/// returns the tags that load it. wasm-bindgen's loader (`--target web`)
-/// only exports a start function, so a call to it is added at the end, with
-/// the module's versioned address: no page carries a script inline.
 fn script(dir: &Path, out: &Path, name: &str) -> rustyard_core::Result<String> {
     let wasm = std::fs::read(dir.join(format!("{name}_bg.wasm")))?;
     let wasm_at = versioned(&format!("{name}.wasm"), &wasm);
@@ -143,6 +132,7 @@ fn starting(glue: &str, wasm_at: &str) -> rustyard_core::Result<String> {
     if !glue.contains("__wbg_init as default") {
         rustyard_core::bail!("wasm-bindgen's loader no longer exports __wbg_init: update rustyard-site");
     }
+    // EXTERNAL: wasm-bindgen's `--target web` loader exports its start function and never calls it.
     Ok(format!("{glue}\n__wbg_init({{ module_or_path: \"{wasm_at}\" }});\n"))
 }
 
@@ -156,12 +146,12 @@ pub(super) fn not_found() -> String {
     )
 }
 
-/// Every page as (path, HTML). Paths end in `/` and are empty for the front page.
-pub(super) fn pages(index: &Index, faces: &Faces) -> Vec<(String, String)> {
+pub(super) fn pages(index: &Index, faces: &Faces, requests: &Requests) -> Vec<(String, String)> {
     let mut out = vec![
         (String::new(), home(index)),
         ("get/".into(), get_page(index)),
         ("alternatives/".into(), alternatives_index(index)),
+        (requests::PATH.into(), requests_page(index, requests)),
         ("agents/".into(), agents_page(index)),
         ("about/".into(), about_page(index, faces)),
         ("why/".into(), why_page(index)),
@@ -191,7 +181,7 @@ mod tests {
     use crate::cards::tile;
     use crate::layout::SCRIPT_SLOT;
     use crate::static_files::asset;
-    use crate::test_support::page_at;
+    use crate::test_support::{page_at, requests};
     use rustyard_core::registry::bundled;
     use std::collections::BTreeSet;
 
@@ -241,7 +231,7 @@ mod tests {
     #[test]
     fn every_internal_link_has_a_page() {
         let index = Index::parse(bundled().as_bytes()).unwrap();
-        let pages = pages(&index, &Faces::default());
+        let pages = pages(&index, &Faces::default(), &requests());
         let paths: BTreeSet<&str> = pages.iter().map(|(p, _)| p.as_str()).collect();
         assert_eq!(paths.len(), pages.len(), "two pages share a path");
         for (path, html) in &pages {
@@ -267,9 +257,8 @@ mod tests {
         let mut index = Index::parse(bundled().as_bytes()).unwrap();
         let app = index.apps.iter().find(|a| a.meta.icon.is_some()).unwrap();
         let url = app.meta.icon.clone().unwrap();
-        // Not fetched: the letter, never the remote file.
         assert!(tile(app).starts_with("<span class=\"tile\""));
-        for (path, html) in pages(&index, &Faces::default()) {
+        for (path, html) in pages(&index, &Faces::default(), &Requests::default()) {
             assert!(!html.contains(&url) && !html.contains("src=\"https:"), "{path}");
             assert!(html.contains("img-src 'self';"), "{path}");
         }
@@ -292,7 +281,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("{url}"));
             assert_eq!(url, versioned(name, bytes), "{name}");
         }
-        for (path, html) in pages(&index, &Faces::default()) {
+        for (path, html) in pages(&index, &Faces::default(), &Requests::default()) {
             assert!(html.contains("font-src 'self';"), "{path}");
             for font in ["fonts/Geist-Regular.woff2", "fonts/Geist-SemiBold.woff2"] {
                 assert!(
@@ -326,7 +315,7 @@ mod tests {
         }
         let redirect = discord_redirect();
         assert!(
-            redirect.contains(&format!(r#"content="0; url={DISCORD_INVITE}""#)),
+            redirect.contains(&format!(r#"content="0; url={DISCORD_REDIRECT_TARGET}""#)),
             "{redirect}"
         );
     }
@@ -334,7 +323,7 @@ mod tests {
     #[test]
     fn the_sitemap_has_every_page_and_the_code_signing_policy() {
         let index = Index::parse(bundled().as_bytes()).unwrap();
-        let pages = pages(&index, &Faces::default());
+        let pages = pages(&index, &Faces::default(), &Requests::default());
         let map = sitemap(&pages);
         assert_eq!(map.matches("<url>").count(), pages.len());
         assert!(map.contains("<loc>https://rustyard.store/code-signing/</loc>"));

@@ -1,6 +1,4 @@
-//! The registry's own files, read and checked offline: manifests,
-//! `incumbents.toml`, `security.toml`, `features.toml` and `claims/`.
-
+use super::flagged;
 use rustyard_core::features::{Claim, Feature};
 use rustyard_core::manifest::Manifest;
 use rustyard_core::policy::{Policy, now_secs, rfc3339};
@@ -14,6 +12,20 @@ use std::path::Path;
 #[serde(deny_unknown_fields)]
 struct IncumbentsFile {
     incumbent: Vec<Incumbent>,
+}
+
+pub(super) fn print_valid(dir: &Path) -> Result<(), Vec<String>> {
+    let (apps, incumbents, policy) = validate(dir)?;
+    let (features, claims) = features(dir, &apps, &incumbents)?;
+    println!(
+        "{} manifests, {} incumbents, {} blocks, {} features and claims for {} applications are valid.",
+        apps.len(),
+        incumbents.len(),
+        policy.block.len(),
+        features.len(),
+        claims.len()
+    );
+    Ok(())
 }
 
 pub(super) fn validate(dir: &Path) -> Result<(Vec<Manifest>, Vec<Incumbent>, Policy), Vec<String>> {
@@ -103,7 +115,6 @@ pub(super) fn validate(dir: &Path) -> Result<(Vec<Manifest>, Vec<Incumbent>, Pol
             }
         }
     }
-    // Missing means nothing is blocked; the file is optional so test registries need none.
     let policy = match std::fs::read_to_string(dir.join("security.toml")) {
         Ok(t) => Policy::parse(&t).unwrap_or_else(|e| {
             errors.push(format!("security.toml: {e}"));
@@ -117,6 +128,8 @@ pub(super) fn validate(dir: &Path) -> Result<(Vec<Manifest>, Vec<Incumbent>, Pol
     };
     let ids: Vec<&str> = manifests.iter().map(|m| m.id.as_str()).collect();
     errors.extend(policy.validate(&ids).into_iter().map(|p| format!("security.toml: {p}")));
+    let listed = flagged::read(dir).map_or_else(|e| vec![e], |list| flagged::validate(&list));
+    errors.extend(listed.into_iter().map(|p| format!("{}: {p}", flagged::FILE)));
     if let Err(e) = features(dir, &manifests, &incumbents) {
         errors.extend(e);
     }
@@ -129,8 +142,6 @@ pub(super) fn validate(dir: &Path) -> Result<(Vec<Manifest>, Vec<Incumbent>, Pol
 
 pub(super) type Claims = BTreeMap<String, Vec<Claim>>;
 
-/// `features.toml` and the claims in `claims/`, checked against the
-/// manifests. Both are optional, so test registries need neither.
 pub(super) fn features(
     dir: &Path,
     manifests: &[Manifest],
@@ -182,7 +193,6 @@ pub(super) fn features(
     }
 }
 
-/// The manifests named by `ids`, each once. An id without a manifest is an error.
 pub(super) fn select(manifests: Vec<Manifest>, ids: &[&str]) -> Result<Vec<Manifest>, Vec<String>> {
     let missing: Vec<String> = ids
         .iter()
@@ -195,9 +205,6 @@ pub(super) fn select(manifests: Vec<Manifest>, ids: &[&str]) -> Result<Vec<Manif
     Ok(manifests.into_iter().filter(|m| ids.contains(&m.id.as_str())).collect())
 }
 
-/// Partial alternatives that the named manifests in `dir` add or change
-/// compared with `base` must say what differs, the system they were compared
-/// on and when (`today` or earlier). The ones already there are left alone.
 pub(super) fn partials(base: &Path, dir: &Path, ids: &[&str], today: &str) -> Result<(), Vec<String>> {
     let read = |root: &Path, id: &str| -> Option<Manifest> {
         let text = std::fs::read_to_string(root.join("apps").join(format!("{id}.toml"))).ok()?;
@@ -235,7 +242,6 @@ pub(super) fn partials(base: &Path, dir: &Path, ids: &[&str], today: &str) -> Re
     }
 }
 
-/// Leave out applications that are blocked as a whole.
 pub(super) fn without_blocked(manifests: Vec<Manifest>, policy: &Policy) -> Vec<Manifest> {
     manifests
         .into_iter()
@@ -369,6 +375,18 @@ mod tests {
             ]
         );
         assert!(policy.blocks_app("one").is_some());
+    }
+
+    #[test]
+    fn validate_reads_flagged_toml() {
+        let dir = registry("flagged", &[("one", "a/one")]);
+        std::fs::write(dir.join("flagged.toml"), "[[flagged]]\napp = \"one\"\n").unwrap();
+        let errors = validate(&dir).unwrap_err();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(
+            errors.len() == 1 && errors[0].starts_with("flagged.toml: "),
+            "{errors:?}"
+        );
     }
 
     #[test]
