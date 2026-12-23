@@ -9,8 +9,8 @@ gui = true
 keywords = ["adblock", "ad blocker", "tracker blocker", "parental control", "content filter", "privacy"]
 
 [install.windows]
-type = "exe"
-asset_pattern = "CleanNet_*_x64-setup.exe"
+type = "msi"
+asset_pattern = "CleanNet_*_x64_en-US.msi"
 arches = ["x86_64"]
 
 [install.linux]
