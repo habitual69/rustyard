@@ -397,8 +397,7 @@ fn resolve<'a>(index: &'a Index, name: &str, os: Os) -> Result<&'a registry::App
     }
     let norm = registry::normalize(name);
     if let Some(a) = index
-        .apps
-        .iter()
+        .every_app()
         .find(|a| registry::normalize(&a.manifest.name) == norm || a.manifest.binaries.iter().any(|b| b == name))
     {
         return Ok(a);
@@ -541,10 +540,18 @@ fn update_each(ctx: &Ctx, jobs: &[(Plan, &registry::App)], failed: &mut Failed) 
             if jobs.len() > 1 {
                 say!("{}", version::titled(&plan.name, &plan.version));
             }
-            install::complete(plan, app, &ctx.host, &ctx.paths, d, true, &mut |p| match p {
-                Progress::Verify => warn!("  verifying checksum"),
-                p => progress(p),
-            })
+            install::complete(
+                plan,
+                app,
+                &ctx.host,
+                &ctx.paths,
+                d,
+                install::Console::Terminal,
+                &mut |p| match p {
+                    Progress::Verify => warn!("  verifying checksum"),
+                    p => progress(p),
+                },
+            )
         });
         match done {
             Ok(done) => say_installed(ctx, plan, done, false, "Update"),
@@ -669,10 +676,20 @@ fn install_one(ctx: &Ctx, id: &str, yes: bool, adopt: bool, verb: &str, then: &s
     if yes && !adopt {
         refuse_unasked_adoption(&plan, then)?;
     }
+    if let Some(n) = ctx.index.language_note(app) {
+        say!("{n}");
+    }
     if !approve(app, &plan, yes, verb)? {
         return Ok(false);
     }
-    let done = install::execute(&plan, app, &ctx.host, &ctx.paths, true, &mut progress)?;
+    let done = install::execute(
+        &plan,
+        app,
+        &ctx.host,
+        &ctx.paths,
+        install::Console::Terminal,
+        &mut progress,
+    )?;
     say_installed(ctx, &plan, done, installed.is_none(), verb);
     Ok(true)
 }
@@ -840,6 +857,7 @@ pub fn run(cmd: Command) -> Result<()> {
                     .map(|h| api::found_result(index, h, &found, &query))
                     .collect();
                 let mut v = serde_json::json!(api::List::new(index, items));
+                v["also"] = serde_json::json!(api::also(index, &query, usize::MAX));
                 v["features"] = serde_json::json!(api::features_asked(index, &found, &query));
                 return print_json(&v);
             }
@@ -884,6 +902,27 @@ pub fn run(cmd: Command) -> Result<()> {
             }
             if let Some(line) = unknown_line(index, &found, &query) {
                 say!("{line}");
+            }
+            for also in search::also(index, &query) {
+                let experimental = if also.section.experimental() {
+                    " (experimental)"
+                } else {
+                    ""
+                };
+                say!("\nAlso in {}{experimental}:", also.section.language);
+                for a in also.apps {
+                    let tags = if a.supports(ctx.host.platform.os) {
+                        String::new()
+                    } else {
+                        format!("not available for {}", ctx.host.platform.os.label())
+                    };
+                    say!(
+                        "{:<14} {:<55} {:>7}★  {tags}",
+                        a.id(),
+                        truncate(a.description(), 55),
+                        a.meta.stars
+                    );
+                }
             }
         }
         Command::Resolve { words, json } => {
@@ -932,6 +971,9 @@ pub fn run(cmd: Command) -> Result<()> {
             if let Some(n) = a.unofficial_note() {
                 say!("  {n}");
             }
+            if let Some(n) = ctx.index.language_note(a) {
+                say!("  {n}");
+            }
             if let Some(n) = a.partial_rust_note() {
                 say!("  {n}");
             }
@@ -954,14 +996,22 @@ pub fn run(cmd: Command) -> Result<()> {
                 say!("  License:    {l}");
             }
             say!(
-                "  Stars:      {}   Rust: {}% of code",
+                "  Stars:      {}   {}: {}% of code",
                 a.meta.stars,
+                a.language(),
                 a.meta.rust_percent
             );
             let p: Vec<_> = a.meta.platforms.iter().map(|o| o.label()).collect();
             say!("  Platforms:  {}", if p.is_empty() { "–".into() } else { p.join(", ") });
             if let Some(tested) = a.tested_summary() {
                 say!("  Checked:    {tested}");
+            }
+            if let Some(g) = a.good_to_know() {
+                say!("  Good to know:");
+                for p in &g.points {
+                    say!("              {}", p.sentence());
+                }
+                say!("              {}", g.from());
             }
             for alt in &a.manifest.alternatives_to {
                 say!(
@@ -1071,7 +1121,7 @@ pub fn run(cmd: Command) -> Result<()> {
                 app.id()
             );
             if confirm(&question, yes)? {
-                say!("{}", replace::apply(&ctx.paths, app, &names, mode)?);
+                say!("{}", replace::apply(&ctx.paths, app, &names, mode)?.said);
             }
         }
         Command::Restore { app } => {
@@ -1170,8 +1220,17 @@ pub fn run(cmd: Command) -> Result<()> {
                 |_| |_| {},
                 |i, download| {
                     let (plan, app) = &ready[i];
-                    let done = download
-                        .and_then(|d| install::complete(plan, app, &ctx.host, &ctx.paths, d, false, &mut |_| {}));
+                    let done = download.and_then(|d| {
+                        install::complete(
+                            plan,
+                            app,
+                            &ctx.host,
+                            &ctx.paths,
+                            d,
+                            install::Console::Detached,
+                            &mut |_| {},
+                        )
+                    });
                     match done {
                         Ok(Installed { receipt: r, note }) => {
                             say!("{} updated to {}.", r.name, version::display(&r.version));

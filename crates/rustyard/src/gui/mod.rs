@@ -1,15 +1,18 @@
 mod actions;
 mod alternatives;
 mod apps;
+mod beyond;
 mod chrome;
 mod dates;
 mod dialog;
+mod i18n;
 mod icons;
 mod library;
 mod needs;
 mod onboard;
 mod own;
 mod pixels;
+mod place;
 mod progress;
 mod settings;
 #[cfg(windows)]
@@ -18,14 +21,19 @@ mod sidebar;
 mod smooth;
 mod style;
 mod takeover;
+#[cfg(test)]
+mod visual;
 
+use i18n::{I18n, SyncStatus};
 use iced::widget::{
     Column, Space, button, checkbox, column, container, image as img, mouse_area, opaque, rich_text, row, scrollable,
     span, stack, text, text_input, tooltip,
 };
 use iced::{Alignment, Element, Length, Task, Theme, mouse, theme::Mode};
+use place::WindowPlace;
 use progress::{Run, Step};
-use rustyard_core::config::{Config, ThemeChoice};
+use rustyard_core::config::{Config, LanguageChoice, Locale, ThemeChoice};
+use rustyard_core::console::Output;
 use rustyard_core::install::{self, Action, Host, Plan, Progress};
 use rustyard_core::manifest::{Kind, Relation};
 use rustyard_core::paths::Paths;
@@ -103,7 +111,9 @@ pub fn run() -> Result<(), String> {
         .default_font(style::UI)
         .theme(Rustyard::window_theme)
         .subscription(Rustyard::subscription)
-        .window(chrome::settings())
+        .window(chrome::settings(
+            Paths::detect().ok().and_then(|p| WindowPlace::load(&p)),
+        ))
         .run()
         .map_err(|e| e.to_string())
 }
@@ -112,6 +122,7 @@ pub fn run() -> Result<(), String> {
 enum Page {
     Discover,
     Browse,
+    Language,
     Oxidize,
     Apps,
     Settings,
@@ -148,6 +159,12 @@ enum OwnUpdate {
     Done,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Leaving {
+    Close,
+    Restart,
+}
+
 #[derive(Debug, Clone)]
 struct Found {
     incumbent: String,
@@ -163,6 +180,7 @@ struct Searched {
     include_unknown: bool,
     index: std::sync::Weak<Index>,
     hits: Vec<(usize, Replaces)>,
+    also: Vec<(usize, Vec<usize>)>,
     unknown: needs::Unknown,
     words_find: bool,
 }
@@ -205,6 +223,7 @@ enum Message {
     Escape,
     FilterInstalled(String),
     Category(Option<String>),
+    Language(String),
     Need(String),
     ClearNeeds,
     IncludeUnknown(bool),
@@ -248,6 +267,7 @@ enum Message {
     Present(Vec<oxidize::Present>),
     Pick(String, bool),
     SetTheme(ThemeChoice),
+    SetLanguage(LanguageChoice),
     UsePackageManagers(bool),
     InstallWith(Option<Manager>),
     StartMenu(bool),
@@ -262,11 +282,13 @@ enum Message {
     HomebrewOffer(Option<self_update::Release>),
     ToggleOwnLog,
     Restart,
+    Leave(Leaving, WindowPlace),
     StartMenuDone(Result<Own, String>),
     AddPath,
     PathAdded(Result<String, String>),
     SystemTheme(Mode),
     Dismiss,
+    Nothing,
     Window(chrome::Op),
     Icons(Vec<(String, img::Handle)>),
     IconsLoaded,
@@ -293,9 +315,11 @@ struct Rustyard {
     browsed: std::cell::RefCell<Option<Browsed>>,
     installed_query: String,
     category: Option<String>,
+    section: String,
     released_at: std::cell::Cell<f32>,
     list_offset: f32,
     system_dark: Option<bool>,
+    system_locale: Locale,
     busy: HashMap<String, &'static str>,
     progress: HashMap<String, Progress>,
     plans: HashMap<String, Result<Plan, String>>,
@@ -305,7 +329,7 @@ struct Rustyard {
     notice: Option<(String, bool)>,
     syncing: bool,
     auto_updated: bool,
-    sync_status: String,
+    sync_status: SyncStatus,
     found: Option<Vec<Found>>,
     present: Vec<oxidize::Present>,
     picked: BTreeSet<String>,
@@ -322,6 +346,7 @@ struct Rustyard {
     pending: Vec<install::Update>,
     shown: usize,
     width: f32,
+    place: Option<WindowPlace>,
     run: Option<Run>,
     runs: u64,
     now: std::time::Instant,
@@ -415,12 +440,14 @@ fn work<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
     to: impl Fn(T) -> Message + Send + 'static,
 ) -> Task<Message> {
+    #[cfg(test)]
+    flow_tests::preview::require_live("background work");
     let (tx, rx) = iced::futures::channel::oneshot::channel();
     std::thread::spawn(move || {
         let _ = tx.send(f());
     });
     Task::perform(async move { rx.await.ok() }, move |r| {
-        r.map(&to).unwrap_or(Message::Dismiss)
+        r.map(&to).unwrap_or(Message::Nothing)
     })
 }
 
@@ -437,19 +464,28 @@ fn throttled(id: &str, send: impl Fn(Message)) -> impl FnMut(Progress) {
     }
 }
 
+#[cfg(test)]
 fn progress_label(busy: &str, progress: Option<&Progress>) -> String {
-    let mb = |b: u64| b as f64 / 1e6;
+    progress_label_in(I18n::en(), busy, progress)
+}
+
+fn progress_label_in(t: I18n, busy: &str, progress: Option<&Progress>) -> String {
+    let mb = |b: u64| t.decimal(b as f64 / 1e6);
     match progress {
-        Some(Progress::Download { done, total }) if *total > 0 && done == total => "Downloaded".into(),
-        Some(Progress::Download { done, total }) if *total > 0 => {
-            format!("Downloading {:.1} / {:.1} MB", mb(*done), mb(*total))
+        Some(Progress::Download { done, total }) if *total > 0 && done == total => t.progress_downloaded().into(),
+        Some(Progress::Download { done, total }) if *total > 0 => t.progress_downloading_pair(mb(*done), mb(*total)),
+        Some(Progress::Download { done, .. }) => t.progress_downloading_done(mb(*done)),
+        Some(Progress::Verify) => t.progress_verifying().into(),
+        Some(Progress::Extract) => t.progress_unpacking().into(),
+        Some(Progress::Install) => t.progress_installing().into(),
+        Some(Progress::Failed(_)) => t.progress_failed().into(),
+        Some(Progress::Output(Output {
+            fraction: Some(done), ..
+        })) => {
+            let verb = t.busy_action(busy);
+            t.progress_fraction(verb.trim_end_matches('…'), format!("{:.0}", done * 100.0))
         }
-        Some(Progress::Download { done, .. }) => format!("Downloading {:.1} MB", mb(*done)),
-        Some(Progress::Verify) => "Verifying…".into(),
-        Some(Progress::Extract) => "Unpacking…".into(),
-        Some(Progress::Install) => "Installing…".into(),
-        Some(Progress::Failed(_)) => "Failed".into(),
-        Some(Progress::Run(_) | Progress::Output(_)) | None => busy.into(),
+        Some(Progress::Run(_) | Progress::Output(_)) | None => t.busy_action(busy),
     }
 }
 
@@ -575,20 +611,20 @@ fn short_number(n: u64) -> String {
     }
 }
 
-fn muted<'a>(s: impl text::IntoFragment<'a>) -> text::Text<'a> {
-    text(s).style(|t: &Theme| text::Style {
+fn muted<'a>(t: I18n, s: impl text::IntoFragment<'a>) -> text::Text<'a> {
+    t.text(s).style(|t: &Theme| text::Style {
         color: Some(style::muted(t)),
     })
 }
 
-fn faint<'a>(s: impl text::IntoFragment<'a>) -> text::Text<'a> {
-    text(s).style(|t: &Theme| text::Style {
+fn faint<'a>(t: I18n, s: impl text::IntoFragment<'a>) -> text::Text<'a> {
+    t.text(s).style(|t: &Theme| text::Style {
         color: Some(style::faint(t)),
     })
 }
 
-fn pill<'a>(label: impl text::IntoFragment<'a>, tone: Tone) -> Element<'a, Message> {
-    container(text(label).size(11).font(style::SEMIBOLD))
+fn pill<'a>(t: I18n, label: impl text::IntoFragment<'a>, tone: Tone) -> Element<'a, Message> {
+    container(text(label).size(11).font(t.semibold_font()))
         .padding([1, 7])
         .style(style::pill(tone))
         .into()
@@ -597,18 +633,19 @@ fn pill<'a>(label: impl text::IntoFragment<'a>, tone: Tone) -> Element<'a, Messa
 const HINT_DELAY: Duration = Duration::from_millis(350);
 
 fn hint<'a>(
+    t: I18n,
     content: impl Into<Element<'a, Message>>,
     note: impl text::IntoFragment<'a>,
     position: tooltip::Position,
 ) -> Element<'a, Message> {
-    let note = container(text(note).size(12)).padding([7, 10]).style(style::hint);
+    let note = container(t.text(note).size(12)).padding([7, 10]).style(style::hint);
     tooltip(content, note, position).gap(6).delay(HINT_DELAY).into()
 }
 
-fn unofficial<'a>(app: &App) -> Element<'a, Message> {
-    let tag = pill("Unofficial", Tone::Warn);
+fn unofficial<'a>(t: I18n, app: &App) -> Element<'a, Message> {
+    let tag = pill(t, t.common_unofficial(), Tone::Warn);
     match app.unofficial_note() {
-        Some(note) => hint(tag, note, tooltip::Position::Bottom),
+        Some(note) => hint(t, tag, note, tooltip::Position::Bottom),
         None => tag,
     }
 }
@@ -619,33 +656,40 @@ pub(crate) enum Place {
     Page,
 }
 
-fn trust_marks<'a>(app: &App, place: Place) -> [Option<Element<'a, Message>>; 2] {
+fn trust_marks<'a>(t: I18n, app: &App, place: Place) -> [Option<Element<'a, Message>>; 2] {
     let unproven = || {
         app.unverified_build_note()
-            .map(|note| ("Unverified build", Tone::Warn, note))
-            .or_else(|| app.large_repo_note().map(|note| ("Large repo", Tone::Neutral, note)))
+            .map(|note| (t.common_unverified_build(), Tone::Warn, note))
+            .or_else(|| {
+                app.large_repo_note()
+                    .map(|note| (t.common_large_repo(), Tone::Neutral, note))
+            })
     };
     let build = match (app.verified_build_note(), place) {
-        (Some(note), _) => Some(("Verified build", Tone::Patina, note)),
+        (Some(note), _) => Some((t.common_verified_build(), Tone::Patina, note)),
         (None, Place::Page) => unproven(),
         (None, Place::Card) => None,
     };
     let advisories = app
         .advisories_note()
         .filter(|_| place == Place::Page)
-        .map(|note| ("Vulnerable dependencies", Tone::Warn, note));
+        .map(|note| (t.common_vulnerable_deps(), Tone::Warn, note));
     [build, advisories]
-        .map(|mark| mark.map(|(label, tone, note)| hint(pill(label, tone), note, tooltip::Position::Bottom)))
+        .map(|mark| mark.map(|(label, tone, note)| hint(t, pill(t, label, tone), note, tooltip::Position::Bottom)))
 }
 
-fn partly_rust<'a>(app: &App) -> Element<'a, Message> {
-    pill(format!("Partly Rust · {}%", app.meta.rust_percent), Tone::Rust)
+fn partly_rust<'a>(t: I18n, app: &App) -> Element<'a, Message> {
+    pill(
+        t,
+        t.common_partly_rust_pct(app.language(), app.meta.rust_percent),
+        Tone::Rust,
+    )
 }
 
-fn badge<'a>(label: impl text::IntoFragment<'a>, tone: Tone) -> Element<'a, Message> {
+fn badge<'a>(t: I18n, label: impl text::IntoFragment<'a>, tone: Tone) -> Element<'a, Message> {
     text(label)
         .size(12)
-        .font(style::SEMIBOLD)
+        .font(t.semibold_font())
         .style(move |t: &Theme| text::Style {
             color: Some(style::tone(t, tone)),
         })
@@ -660,28 +704,24 @@ fn verification_tone(v: Verification) -> Tone {
     }
 }
 
-fn fit<'a>(rel: Relation) -> Element<'a, Message> {
+fn fit<'a>(t: I18n, rel: Relation) -> Element<'a, Message> {
     let direct = rel == Relation::Direct;
-    let meaning = if direct {
-        "Same job, same way of working"
-    } else {
-        "Covers much of the same, but works its own way"
-    };
+    let meaning = t.relation_meaning(rel);
     let tag = row![
         container(Space::new())
             .width(7)
             .height(7)
             .style(style::relation_dot(direct)),
-        text(rel.label())
+        text(t.relation(rel))
             .size(12.5)
-            .font(style::MEDIUM)
+            .font(t.medium_font())
             .style(move |t: &Theme| text::Style {
                 color: Some(style::relation(t, direct)),
             }),
     ]
     .spacing(6)
     .align_y(Alignment::Center);
-    hint(tag, meaning, tooltip::Position::Right)
+    hint(t, tag, meaning, tooltip::Position::Right)
 }
 
 fn monogram<'a>(name: &str, size: f32) -> Element<'a, Message> {
@@ -699,18 +739,18 @@ fn monogram<'a>(name: &str, size: f32) -> Element<'a, Message> {
         .into()
 }
 
-fn group_title<'a>(s: &str) -> text::Text<'a> {
+fn group_title<'a>(t: I18n, s: &str) -> text::Text<'a> {
     text(s.to_string())
         .size(22)
-        .font(style::SEMIBOLD)
+        .font(t.semibold_font())
         .line_height(1.2)
         .style(|t: &Theme| text::Style {
             color: Some(style::heading(t)),
         })
 }
 
-fn caps<'a>(s: &str) -> text::Text<'a> {
-    faint(s.to_uppercase()).size(12.5).font(style::SEMIBOLD)
+fn caps<'a>(t: I18n, s: &str) -> text::Text<'a> {
+    faint(t, s.to_uppercase()).size(12.5).font(t.semibold_font())
 }
 
 fn hairline<'a>() -> Element<'a, Message> {
@@ -770,8 +810,8 @@ const REPO: &str = "https://github.com/rustyardorg/rustyard";
 // EXTERNAL: Discord invites can expire. This address forwards to the current one.
 const DISCORD: &str = "https://rustyard.store/discord/";
 
-fn star<'a>(label: impl text::IntoFragment<'a>, repository: &str) -> iced::widget::Button<'a, Message> {
-    button(starred(label, 13.0, style::UI))
+fn star<'a>(t: I18n, label: impl text::IntoFragment<'a>, repository: &str) -> iced::widget::Button<'a, Message> {
+    button(starred(label, 13.0, t.ui_font()))
         .padding([6, 14])
         .style(style::secondary)
         .on_press(Message::Url(repository.to_string()))
@@ -781,11 +821,11 @@ const FEATURED: [&str; 4] = rustyard_core::registry::FEATURED;
 
 type ButtonStyle = fn(&Theme, button::Status) -> button::Style;
 
-fn small<'a>(label: impl text::IntoFragment<'a>, style: ButtonStyle) -> iced::widget::Button<'a, Message> {
+fn small<'a>(t: I18n, label: impl text::IntoFragment<'a>, style: ButtonStyle) -> iced::widget::Button<'a, Message> {
     button(
         text(label)
             .size(13)
-            .font(style::MEDIUM)
+            .font(t.medium_font())
             .align_x(Alignment::Center)
             .align_y(Alignment::Center),
     )
@@ -802,15 +842,15 @@ fn panel<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
         .into()
 }
 
-fn empty<'a>(title: &'a str, body: &'a str, action: Option<(&'a str, Message)>) -> Element<'a, Message> {
+fn empty<'a>(t: I18n, title: &'a str, body: &'a str, action: Option<(&'a str, Message)>) -> Element<'a, Message> {
     let mut c = column![
         text(title)
             .size(17)
-            .font(style::SEMIBOLD)
+            .font(t.semibold_font())
             .style(|t: &Theme| text::Style {
                 color: Some(style::heading(t)),
             }),
-        muted(body).size(14.5).align_x(Alignment::Center),
+        muted(t, body).size(14.5).align_x(Alignment::Center),
     ]
     .spacing(6)
     .max_width(460)
@@ -820,7 +860,7 @@ fn empty<'a>(title: &'a str, body: &'a str, action: Option<(&'a str, Message)>) 
             button(
                 text(label)
                     .size(14)
-                    .font(style::MEDIUM)
+                    .font(t.medium_font())
                     .height(FILL)
                     .align_y(Alignment::Center),
             )
@@ -842,20 +882,32 @@ fn group<'a>(rows: Vec<Element<'a, Message>>) -> Element<'a, Message> {
     list(rows, [14, 8])
 }
 
-fn title<'a>(s: impl text::IntoFragment<'a>) -> text::Text<'a> {
-    text(s).size(36).font(style::SEMIBOLD).line_height(1.1)
+fn title<'a>(t: I18n, s: impl text::IntoFragment<'a>) -> text::Text<'a> {
+    text(s).size(36).font(t.semibold_font()).line_height(1.1)
 }
 
-fn heading<'a>(title_: impl text::IntoFragment<'a>, subtitle: impl text::IntoFragment<'a>) -> Element<'a, Message> {
-    column![title(title_), muted(subtitle).size(14.5)].spacing(6).into()
+fn heading<'a>(
+    t: I18n,
+    title_: impl text::IntoFragment<'a>,
+    subtitle: impl text::IntoFragment<'a>,
+) -> Element<'a, Message> {
+    column![title(t, title_), muted(t, subtitle).size(14.5)]
+        .spacing(6)
+        .into()
 }
 
 impl Rustyard {
     fn boot() -> (Self, Task<Message>) {
-        Self::boot_in(Paths::detect().unwrap_or_else(|_| Paths::under(std::env::temp_dir().join("rustyard"))))
+        let paths = Paths::detect().unwrap_or_else(|_| Paths::under(std::env::temp_dir().join("rustyard")));
+        Self::boot_with_locale(paths, i18n::detect_system_locale())
     }
 
+    #[cfg(test)]
     fn boot_in(paths: Paths) -> (Self, Task<Message>) {
+        Self::boot_with_locale(paths, Locale::En)
+    }
+
+    fn boot_with_locale(paths: Paths, system_locale: Locale) -> (Self, Task<Message>) {
         let (config, notice) = Config::load_noting(&paths);
         let host = Host::detect().unwrap_or_else(|| {
             let platform = rustyard_core::platform::Platform {
@@ -886,13 +938,50 @@ impl Rustyard {
                 .as_deref()
                 .is_some_and(|e| !self_install::is_installed_copy(&paths, e))
             && managed.is_none();
-        let mut state = Rustyard {
-            installable,
-            start_menu: own,
+        let place = WindowPlace::load(&paths);
+        let mut state = Self::initial_state(paths, config, system_locale, host, index, receipts, place);
+        state.installable = installable;
+        state.start_menu = own;
+        state.exe = exe;
+        state.managed = managed;
+        state.notice = notice.map(|n| (n, true));
+        state.pending = pending;
+        if !state.config.oxidize_seen {
+            state.walk = Some(onboard::Walk::new());
+        }
+        let replaced = state.receipts.iter().any(|r| !r.replaces.is_empty());
+        let paths = state.paths.clone();
+        let tasks = Task::batch([
+            if replaced || replace::behind(&state.paths) {
+                work(move || drop(replace::sync(&paths)), |()| Message::Nothing).discard()
+            } else {
+                Task::none()
+            },
+            iced::system::theme().map(Message::SystemTheme),
+            Task::done(Message::Recheck),
+            Task::done(Message::Scan),
+            state.load_icons(),
+            place::restore(place),
+        ]);
+        (state, tasks)
+    }
+
+    fn initial_state(
+        paths: Paths,
+        config: Config,
+        system_locale: Locale,
+        host: Host,
+        index: Arc<Index>,
+        receipts: Vec<Receipt>,
+        place: Option<WindowPlace>,
+    ) -> Self {
+        Rustyard {
+            installable: false,
+            start_menu: None,
             own_update: OwnUpdate::Idle,
             own_run: None,
-            exe,
-            managed,
+            exe: None,
+            managed: None,
             homebrew_offer: None,
             paths,
             config,
@@ -907,28 +996,31 @@ impl Rustyard {
             browsed: std::cell::RefCell::new(None),
             installed_query: String::new(),
             category: None,
+            section: String::new(),
             released_at: std::cell::Cell::new(0.0),
             list_offset: 0.0,
             system_dark: None,
+            system_locale,
             busy: HashMap::new(),
             progress: HashMap::new(),
             plans: HashMap::new(),
             dialog: None,
             waiting: VecDeque::new(),
             show_tech: false,
-            notice: notice.map(|n| (n, true)),
+            notice: None,
             syncing: false,
             auto_updated: false,
-            sync_status: "cached".into(),
+            sync_status: SyncStatus::Cached,
             found: None,
             present: Vec::new(),
             picked: BTreeSet::new(),
             path_status: None,
             icons: HashMap::new(),
             icon_loads: 0,
-            pending,
+            pending: Vec::new(),
             shown: PAGE,
-            width: 1180.0,
+            width: place.map_or(chrome::SIZE, |p| p.normal_size).width,
+            place,
             run: None,
             runs: 0,
             now: std::time::Instant::now(),
@@ -944,24 +1036,7 @@ impl Rustyard {
             search_filters: SearchFilters::default(),
             categories_open: false,
             featured: 0,
-        };
-        if !state.config.oxidize_seen {
-            state.walk = Some(onboard::Walk::new());
         }
-        let replaced = state.receipts.iter().any(|r| !r.replaces.is_empty());
-        let paths = state.paths.clone();
-        let tasks = Task::batch([
-            if replaced || replace::behind(&state.paths) {
-                work(move || drop(replace::sync(&paths)), |()| Message::Dismiss).discard()
-            } else {
-                Task::none()
-            },
-            iced::system::theme().map(Message::SystemTheme),
-            Task::done(Message::Recheck),
-            Task::done(Message::Scan),
-            state.load_icons(),
-        ]);
-        (state, tasks)
     }
 
     fn subscription(&self) -> iced::Subscription<Message> {
@@ -972,6 +1047,7 @@ impl Rustyard {
         iced::Subscription::batch([
             iced::system::theme_changes().map(Message::SystemTheme),
             iced::window::resize_events().map(|(_, size)| Message::Resized(size.width)),
+            iced::window::close_requests().map(|_| Message::Window(chrome::Op::Close)),
             iced::keyboard::listen().filter_map(shortcut),
             iced::event::listen_with(mouse_shortcut),
             if moving {
@@ -1016,7 +1092,9 @@ impl Rustyard {
     }
 
     fn load_icons(&mut self) -> Task<Message> {
-        let mut apps: Vec<&App> = self.index.apps.iter().collect();
+        #[cfg(test)]
+        flow_tests::preview::require_live("icon downloads");
+        let mut apps: Vec<&App> = self.index.every_app().collect();
         apps.sort_by_key(|a| std::cmp::Reverse(a.meta.stars));
         let mut urls = Vec::new();
         for url in apps.into_iter().filter_map(|a| a.meta.icon.as_ref()) {
@@ -1046,9 +1124,9 @@ impl Rustyard {
     }
 
     fn remove_unused_icons(&self) -> Task<Message> {
-        let urls: Vec<String> = self.index.apps.iter().filter_map(|a| a.meta.icon.clone()).collect();
+        let urls: Vec<String> = self.index.every_app().filter_map(|a| a.meta.icon.clone()).collect();
         let paths = self.paths.clone();
-        work(move || icons::remove_unused(&paths, &urls), |()| Message::Dismiss).discard()
+        work(move || icons::remove_unused(&paths, &urls), |()| Message::Nothing).discard()
     }
 
     fn framed<'a>(&self, id: &str, name: &str, size: f32) -> Element<'a, Message> {
@@ -1086,9 +1164,17 @@ impl Rustyard {
             .find(|p| allowed && p.id == id && self.receipt(id).is_none())
     }
 
+    fn locale(&self) -> Locale {
+        self.config.language.resolve(self.system_locale)
+    }
+
+    fn t(&self) -> I18n {
+        I18n::new(self.locale())
+    }
+
     fn busy_label(&self, id: &str) -> Option<String> {
         let busy = self.busy.get(id)?;
-        Some(progress_label(busy, self.progress.get(id)))
+        Some(progress_label_in(self.t(), busy, self.progress.get(id)))
     }
 
     fn updates(&self) -> &[install::Update] {
@@ -1122,11 +1208,7 @@ impl Rustyard {
     }
 
     fn oxidize_label(&self) -> &'static str {
-        match self.host.platform.os {
-            Os::Macos => "Oxidize this Mac",
-            Os::Windows => "Oxidize this PC",
-            _ => "Oxidize this computer",
-        }
+        self.t().oxidize_label(self.host.platform.os)
     }
 
     fn replaceable(&self, app: &App) -> bool {
@@ -1157,18 +1239,15 @@ impl Rustyard {
 
     fn star_ask(&self) -> Option<Element<'_, Message>> {
         let name = self.star_offer.as_deref()?;
+        let t = self.t();
         Some(panel(
             row![
-                muted(format!(
-                    "Rustyard just installed {name}. If it saved you time, a star on GitHub helps more people find Rustyard."
-                ))
-                .size(13)
-                .width(FILL),
-                button(text("Not now").size(13))
+                muted(t, t.star_ask_body(name)).size(13).width(FILL),
+                button(t.text(t.common_not_now()).size(13))
                     .padding([6, 14])
                     .style(style::secondary)
                     .on_press(Message::SkipStar),
-                button(starred("Star Rustyard", 13.0, style::SEMIBOLD))
+                button(starred(t.common_star_rustyard(), 13.0, t.semibold_font()))
                     .padding([6, 14])
                     .style(style::primary)
                     .on_press(Message::StarRustyard),
@@ -1184,6 +1263,7 @@ impl Rustyard {
             None => match self.page {
                 Page::Discover => self.discover(),
                 Page::Browse => self.browse(),
+                Page::Language => self.language_view(),
                 Page::Apps => self.installed(),
                 Page::Oxidize => self.oxidize_view(),
                 Page::Settings => self.settings(),
@@ -1226,9 +1306,10 @@ impl Rustyard {
         };
         let mut layers = stack![base].width(FILL).height(FILL);
         if let Some((msg, error)) = &self.notice {
+            let t = self.t();
             let toast = container(
                 row![
-                    text(msg.as_str()).size(13.5).width(FILL),
+                    t.text(msg.as_str()).size(13.5).width(FILL),
                     button(
                         text("\u{d7}")
                             .size(16)
@@ -1635,6 +1716,18 @@ mod tests {
     }
 
     #[test]
+    fn a_card_shows_how_far_a_package_manager_is() {
+        let said = |fraction| {
+            Progress::Output(Output {
+                fraction,
+                ..Output::default()
+            })
+        };
+        assert_eq!(progress_label("Updating…", Some(&said(Some(0.45)))), "Updating 45%");
+        assert_eq!(progress_label("Updating…", Some(&said(None))), "Updating…");
+    }
+
+    #[test]
     fn every_page_can_be_drawn() {
         let mut app = opened();
         let first = app.index.apps[0].id().to_string();
@@ -1650,6 +1743,7 @@ mod tests {
         for page in [
             Page::Discover,
             Page::Browse,
+            Page::Language,
             Page::Apps,
             Page::Oxidize,
             Page::Settings,
@@ -1801,7 +1895,7 @@ mod tests {
     #[test]
     fn logos_are_loaded_once_per_url() {
         let mut app = opened();
-        let urls: std::collections::HashSet<_> = app.index.apps.iter().filter_map(|a| a.meta.icon.clone()).collect();
+        let urls: std::collections::HashSet<_> = app.index.every_app().filter_map(|a| a.meta.icon.clone()).collect();
         assert_eq!(app.icons.len(), urls.len());
         app.icons.clear();
         assert_eq!(app.load_icons().units(), 1);
@@ -1901,6 +1995,41 @@ mod tests {
     fn dots_inside_an_error_are_kept() {
         let msg = auto_update_notice(&["Foo: Foo 1.2.3 failed: see https://example.com/a.b."]);
         assert!(msg.contains("Foo 1.2.3 failed: see https://example.com/a.b"), "{msg}");
+    }
+
+    #[test]
+    fn every_page_renders_in_all_supported_locales() {
+        let mut app = opened();
+        let first = app.index.apps[0].id().to_string();
+        app.found = Some(vec![Found {
+            incumbent: "grep".into(),
+            path: "/usr/bin/grep".into(),
+            commands: vec!["grep".into()],
+            alternatives: vec![(first.clone(), Relation::Direct, Some("A note.".into()))],
+            partial: Vec::new(),
+        }]);
+        app.picked.insert(first.clone());
+        for locale in Locale::ALL {
+            app.system_locale = locale;
+            app.config.language = LanguageChoice::System;
+            app.walk = None;
+            for page in [
+                Page::Discover,
+                Page::Browse,
+                Page::Apps,
+                Page::Oxidize,
+                Page::Settings,
+                Page::Port,
+            ] {
+                let _ = app.update(Message::Nav(page));
+                let _ = app.view();
+            }
+            let _ = app.update(Message::Open(first.clone()));
+            let _ = app.view();
+            app.detail = None;
+            app.walk = Some(onboard::Walk::new());
+            let _ = app.view();
+        }
     }
 }
 

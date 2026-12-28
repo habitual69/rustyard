@@ -21,10 +21,20 @@
 <p align="center">
   <a href="https://github.com/rustyardorg/rustyard/releases"><img src="https://img.shields.io/github/v/release/rustyardorg/rustyard?style=flat&colorA=1C1411&colorB=FD5501&label=release" alt="Latest release"></a>
   <a href="https://github.com/rustyardorg/rustyard/stargazers"><img src="https://img.shields.io/github/stars/rustyardorg/rustyard?style=flat&colorA=1C1411&colorB=FD5501&label=stars" alt="GitHub stars"></a>
-  <a href="https://github.com/rustyardorg/rustyard/releases"><img src="https://img.shields.io/github/downloads/rustyardorg/rustyard/total?style=flat&colorA=1C1411&colorB=FD5501&label=downloads" alt="Total downloads"></a>
+  <a href="https://github.com/rustyardorg/rustyard/releases"><img src="https://img.shields.io/endpoint?url=https%3A%2F%2Frustyard.store%2Fbadge%2Fdownloads.json&style=flat&labelColor=1C1411&color=FD5501" alt="Total downloads"></a>
   <a href="https://rustyard.store/#apps"><img src="https://img.shields.io/endpoint?url=https%3A%2F%2Frustyard.store%2Fbadge%2Fapps.json&style=flat&labelColor=1C1411&color=FD5501" alt="Applications in the registry"></a>
   <a href="docs/MCP.md"><img src="https://img.shields.io/badge/MCP-local%20%2B%20remote-FD5501?style=flat&labelColor=1C1411" alt="MCP server, local and remote"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-FD5501?style=flat&labelColor=1C1411" alt="MIT license"></a>
+</p>
+
+<p align="center">
+  <b>English</b> ·
+  <a href="docs/readme/README.de.md">Deutsch</a> ·
+  <a href="docs/readme/README.es.md">Español</a> ·
+  <a href="docs/readme/README.hi.md">हिन्दी</a> ·
+  <a href="docs/readme/README.pt-BR.md">Português (Brasil)</a> ·
+  <a href="docs/readme/README.ru.md">Русский</a> ·
+  <a href="docs/readme/README.zh-CN.md">简体中文</a>
 </p>
 
 <br>
@@ -80,6 +90,8 @@
 | **Nix** | Linux x86-64 and ARM64, Apple silicon | `nix profile install github:rustyardorg/rustyard` |
 | **From source** | Rust 1.89 or later | `cargo install --git https://github.com/rustyardorg/rustyard --locked rustyard` |
 
+Already use WinGet, Scoop or Homebrew? [Rustyard works alongside them](docs/FAQ.md#why-not-winget-scoop-or-homebrew).
+
 > [!TIP]
 > Every download, Windows and NixOS notes, updates and a prompt that lets an AI assistant install it: [Install and update](docs/INSTALL.md).
 
@@ -89,7 +101,7 @@ Run `rustyard` to open the app:
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/app-light.png">
-  <img src="docs/assets/app-dark.png" width="800" alt="The Rustyard app on macOS. A featured banner for Zed sits above a row titled Faster versions of what you use, found on this Mac: Zed for VS Code and Helix for Vim, marked Partial, and ripgrep for grep and eza for ls, marked Direct, each with an Install or Swap in button. The sidebar has search across 467 apps, Discover, Categories, Oxidize this Mac and My apps.">
+  <img src="docs/assets/app-dark.png" width="800" alt="The Rustyard app on macOS. A featured banner for Zed sits above a row titled Faster versions of what you use, found on this Mac: Zed for VS Code and Helix for Vim, marked Partial, and ripgrep for grep and eza for ls, marked Direct, each with an Install or Swap in button. The sidebar has search, Discover, Categories, Oxidize this Mac and My apps.">
 </picture>
 
 Everything it does also works in a terminal, and the [command-line edition](docs/HOW-IT-WORKS.md#command-line) has only the terminal part:
@@ -191,7 +203,7 @@ If your app is in the registry, add the badge to its README. It links to the app
   </tr>
 </table>
 
-<p align="center">Rustyard is a team effort by Einar Holt, Mikkel Skretteberg and Oscar Westbye, AI engineers at <a href="https://wybe.me">Wybe Robotics</a>.<br>We started the project together in December 2026. <a href="https://rustyard.store/about/">More about us →</a></p>
+<p align="center">Rustyard is a team effort by Einar Holt, Mikkel Skretteberg and Oscar Westbye, AI engineers at <a href="https://wybe.me">Wybe Robotics</a>.<br>We write much of it <a href="docs/FAQ.md#is-rustyard-built-with-ai">with Claude Code</a>.<br>We started the project together in December 2026. <a href="https://rustyard.store/about/">More about us →</a></p>
 
 ## License
 

@@ -4,10 +4,10 @@ use crate::install::{self, Plan};
 use crate::manifest::{Kind, Relation};
 use crate::platform::{Arch, Os};
 use crate::receipts::{Receipt, Verification};
-use crate::registry::{App, Incumbent, Index};
+use crate::registry::{App, Incumbent, Index, Section};
 use crate::search::{Found, Hit, Query};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// Within one version, fields are only added, never renamed or removed.
 pub const SCHEMA: u32 = 1;
@@ -28,7 +28,12 @@ pub struct AppRecord {
     pub released_at: Option<String>,
     pub stars: u64,
     pub license: Option<String>,
-    /// Share of the code that is Rust, 0–100.
+    /// `Rust`, or the language of the section it is listed in.
+    pub language: String,
+    /// Share of the code that is in `language`, 0–100.
+    pub language_percent: u8,
+    /// Share of the code that is Rust, 0–100. 0 for an app of another
+    /// language, where it is not measured.
     pub rust_percent: u8,
     /// Rust is the second largest language, not the largest.
     pub partly_rust: bool,
@@ -45,6 +50,9 @@ pub struct AppRecord {
     /// Crates in the offered release with a serious vulnerability that was
     /// public at least 90 days before it came out.
     pub advisories: Vec<crate::registry::Advisory>,
+    /// What a person should know before installing, from the app's file in
+    /// the registry or else our review of the source. `None` when neither says.
+    pub good_to_know: Option<GoodToKnow>,
     pub archived: bool,
     pub repository: String,
     pub homepage: Option<String>,
@@ -57,6 +65,21 @@ pub struct AppRecord {
     /// Features the app is known to have or lack, from `features.json`. A
     /// feature not listed is unknown, not missing.
     pub features: Vec<HasFeature>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct GoodToKnow {
+    /// The release that was reviewed; others can differ. `None` when the
+    /// points are from the app's file.
+    pub version: Option<String>,
+    /// Empty when there is nothing to say.
+    pub points: Vec<KnownPoint>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct KnownPoint {
+    pub id: &'static str,
+    pub text: &'static str,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -158,6 +181,19 @@ pub struct SearchResult {
     /// What is known of the features the search asked for, for this app.
     /// Null when it asked for none.
     pub coverage: Option<Coverage>,
+}
+
+/// Apps written in one other language than Rust.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SectionRecord {
+    pub id: String,
+    pub language: String,
+    pub about: String,
+    /// What to know before installing its apps. Null when the language is
+    /// not experimental.
+    pub warning: Option<String>,
+    pub page: String,
+    pub apps: Vec<AppRecord>,
 }
 
 /// One app against the features a search asked for, by id. Each asked
@@ -328,6 +364,7 @@ pub fn app_page(id: &str) -> String {
 pub fn record(index: &Index, app: &App) -> AppRecord {
     let m = &app.manifest;
     let meta = &app.meta;
+    let in_rust = app.language() == crate::languages::RUST;
     AppRecord {
         id: m.id.clone(),
         name: m.name.clone(),
@@ -355,12 +392,25 @@ pub fn record(index: &Index, app: &App) -> AppRecord {
             .license
             .clone()
             .filter(|l| !l.is_empty() && !["NOASSERTION", "Other"].contains(&l.as_str())),
-        rust_percent: meta.rust_percent,
-        partly_rust: app.partial_rust(),
+        language: app.language().to_string(),
+        language_percent: meta.rust_percent,
+        rust_percent: if in_rust { meta.rust_percent } else { 0 },
+        partly_rust: in_rust && app.partial_rust(),
         unofficial: app.unofficial().map(|u| clean(u, 64)),
         new_project: app.new_project(),
         verified_build: meta.verified_build,
         advisories: meta.advisories.clone(),
+        good_to_know: meta.good_to_know.as_ref().map(|g| GoodToKnow {
+            version: g.version.clone(),
+            points: g
+                .points
+                .iter()
+                .map(|p| KnownPoint {
+                    id: p.id(),
+                    text: p.sentence(),
+                })
+                .collect(),
+        }),
         archived: meta.archived,
         repository: m.repository.clone(),
         homepage: meta.homepage.clone().filter(|h| !h.is_empty()),
@@ -381,6 +431,33 @@ pub fn record(index: &Index, app: &App) -> AppRecord {
     }
 }
 
+fn section_record<'a>(index: &Index, section: &Section, apps: impl IntoIterator<Item = &'a App>) -> SectionRecord {
+    SectionRecord {
+        id: section.id(),
+        language: section.language.clone(),
+        about: section.about.clone(),
+        warning: section.warning.clone(),
+        page: format!("{SITE}/languages/{}/", section.id()),
+        apps: apps.into_iter().map(|a| record(index, a)).collect(),
+    }
+}
+
+pub fn sections(index: &Index) -> Vec<SectionRecord> {
+    index
+        .sections
+        .iter()
+        .map(|s| section_record(index, s, &s.apps))
+        .collect()
+}
+
+/// What a search finds beyond Rust, at most `limit` apps for each language.
+pub fn also(index: &Index, q: &Query, limit: usize) -> Vec<SectionRecord> {
+    crate::search::also(index, q)
+        .into_iter()
+        .map(|found| section_record(index, found.section, found.apps.into_iter().take(limit)))
+        .collect()
+}
+
 /// Every feature, in the order of `registry/features.toml`.
 pub fn features(index: &Index) -> Vec<FeatureRecord> {
     features_for(index, None)
@@ -388,6 +465,27 @@ pub fn features(index: &Index) -> Vec<FeatureRecord> {
 
 /// The features that apply to apps of `category`, or all of them.
 pub fn features_for(index: &Index, category: Option<&str>) -> Vec<FeatureRecord> {
+    feature_records(index, category, index.apps.iter(), None)
+}
+
+fn feature_records<'a>(
+    index: &Index,
+    category: Option<&str>,
+    apps: impl Iterator<Item = &'a App>,
+    os: Option<Os>,
+) -> Vec<FeatureRecord> {
+    let mut counts = HashMap::new();
+    for (i, app) in apps.enumerate() {
+        for claim in &app.meta.features {
+            if claim.state.has() && claim.holds_on(os) {
+                let (count, last_app) = counts.entry(claim.feature.as_str()).or_insert((0, None));
+                if *last_app != Some(i) {
+                    *count += 1;
+                    *last_app = Some(i);
+                }
+            }
+        }
+    }
     index
         .features
         .iter()
@@ -398,11 +496,7 @@ pub fn features_for(index: &Index, category: Option<&str>) -> Vec<FeatureRecord>
             aliases: f.aliases.clone(),
             applies_to: f.applies_to.clone(),
             description: f.description.clone(),
-            apps: index
-                .apps
-                .iter()
-                .filter(|a| a.meta.features.iter().any(|c| c.feature == f.id && c.state.has()))
-                .count(),
+            apps: counts.get(f.id.as_str()).map_or(0, |&(count, _)| count),
         })
         .collect()
 }
@@ -412,8 +506,8 @@ pub fn features_for(index: &Index, category: Option<&str>) -> Vec<FeatureRecord>
 /// part, most such apps first. `apps` counts only apps in the category, and
 /// with `os` only claims that hold on that system.
 pub fn offered_features(index: &Index, category: Option<&str>, os: Option<Os>) -> Vec<FeatureRecord> {
-    let apps: Vec<&App> = index.apps.iter().filter(|a| in_category(a, category)).collect();
-    offered_among(index, category, &apps, os)
+    let apps = index.apps.iter().filter(|a| in_category(a, category));
+    offered_among(index, category, apps, os)
 }
 
 /// Like [`offered_features`], but for the apps the words `text` find in
@@ -423,35 +517,25 @@ pub fn offered_for_search(index: &Index, text: &str, category: Option<&str>, os:
     if text.trim().is_empty() {
         return offered_features(index, category, os);
     }
-    let apps: Vec<&App> = crate::search::search(index, text, os)
+    let apps = crate::search::search(index, text, os)
         .into_iter()
         .map(|h| h.app)
-        .filter(|a| in_category(a, category))
-        .collect();
-    offered_among(index, category, &apps, os)
+        .filter(|a| in_category(a, category));
+    offered_among(index, category, apps, os)
 }
 
 fn in_category(app: &App, category: Option<&str>) -> bool {
     category.is_none_or(|c| app.manifest.category.as_deref() == Some(c))
 }
 
-fn offered_among(index: &Index, category: Option<&str>, apps: &[&App], os: Option<Os>) -> Vec<FeatureRecord> {
-    let mut offered: Vec<FeatureRecord> = features_for(index, category)
-        .into_iter()
-        .map(|mut f| {
-            f.apps = apps
-                .iter()
-                .filter(|a| {
-                    a.meta
-                        .features
-                        .iter()
-                        .any(|c| c.feature == f.id && c.state.has() && c.holds_on(os))
-                })
-                .count();
-            f
-        })
-        .filter(|f| f.apps > 0)
-        .collect();
+fn offered_among<'a>(
+    index: &Index,
+    category: Option<&str>,
+    apps: impl Iterator<Item = &'a App>,
+    os: Option<Os>,
+) -> Vec<FeatureRecord> {
+    let mut offered = feature_records(index, category, apps, os);
+    offered.retain(|f| f.apps > 0);
     offered.sort_by_key(|f| std::cmp::Reverse(f.apps));
     offered
 }
@@ -781,6 +865,18 @@ mod tests {
     }
 
     #[test]
+    fn an_app_of_another_language_says_so_and_claims_no_rust() {
+        let index = crate::languages::tests::with_zig_app();
+        let zig = record(&index, index.app("zig-app").unwrap());
+        assert_eq!((zig.language.as_str(), zig.rust_percent), ("Zig", 0));
+        assert!(zig.language_percent > 0 && !zig.partly_rust);
+        let rg = record(&index, index.app("ripgrep").unwrap());
+        assert_eq!((rg.language.as_str(), rg.rust_percent), ("Rust", rg.language_percent));
+        let ids: Vec<String> = sections(&index).into_iter().map(|s| s.id).collect();
+        assert_eq!(ids, ["zig"]);
+    }
+
+    #[test]
     fn record_has_the_facts_agents_need() {
         let index = index();
         let rg = record(&index, index.app("ripgrep").unwrap());
@@ -906,6 +1002,22 @@ mod tests {
         assert!(offered_features(&index, Some("games"), None).is_empty());
         let all = offered_features(&index, None, None);
         assert!(all.len() >= terminal.len() && all.iter().all(|f| f.apps > 0));
+    }
+
+    #[test]
+    fn count_apps_once_and_keep_catalogue_counts_across_categories() {
+        let mut index = crate::search::feature_tests::index();
+        let app = index.apps.iter_mut().find(|a| a.id() == "wezterm").unwrap();
+        app.meta.features.extend_from_within(..);
+        let counts = |records: Vec<FeatureRecord>, id: &str| records.into_iter().find(|f| f.id == id).map(|f| f.apps);
+        let terminal = Some("terminal");
+        assert_eq!(counts(features_for(&index, terminal), "splits"), Some(2));
+        assert_eq!(counts(offered_features(&index, terminal, None), "splits"), Some(2));
+        assert_eq!(counts(features_for(&index, terminal), "vim-keybindings"), Some(2));
+        assert_eq!(
+            counts(offered_features(&index, terminal, None), "vim-keybindings"),
+            None
+        );
     }
 
     #[test]

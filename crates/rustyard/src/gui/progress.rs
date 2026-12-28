@@ -1,4 +1,5 @@
 use super::*;
+use apps::clip;
 use iced::widget::{column, progress_bar};
 use rustyard_core::install::Progress;
 use std::time::Instant;
@@ -9,10 +10,16 @@ pub(super) enum Step {
     Download(Option<f32>),
     Verify,
     Install,
-    Run,
+    Run(Doing),
     Rename,
     Done(Option<String>),
     Failed(String),
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(super) struct Doing {
+    pub what: String,
+    pub fraction: Option<f32>,
 }
 
 impl Step {
@@ -27,13 +34,16 @@ impl Step {
                     return None;
                 }
                 *last = Some(pct.unwrap_or(u32::MAX));
-                Step::Download((total > 0).then(|| done as f32 / total as f32))
+                Step::Download((total > 0).then_some(done as f32 / total as f32))
             }
             Progress::Verify => Step::Verify,
             Progress::Extract | Progress::Install => Step::Install,
-            Progress::Run(_) => Step::Run,
+            Progress::Run(_) => Step::Run(Doing::default()),
             Progress::Failed(why) => Step::Failed(why),
-            Progress::Output(_) => return None,
+            Progress::Output(out) => Step::Run(Doing {
+                what: out.step,
+                fraction: out.fraction,
+            }),
         })
     }
 
@@ -44,22 +54,42 @@ impl Step {
     fn unknown(&self) -> bool {
         matches!(
             self,
-            Step::Download(None) | Step::Verify | Step::Install | Step::Run | Step::Rename
+            Step::Download(None)
+                | Step::Verify
+                | Step::Install
+                | Step::Run(Doing { fraction: None, .. })
+                | Step::Rename
         )
     }
 
-    fn words(&self) -> String {
+    fn share(&self) -> f32 {
         match self {
-            Step::Waiting => "Waiting".into(),
-            Step::Download(Some(f)) if *f >= 1.0 => "Downloaded".into(),
-            Step::Download(Some(f)) => format!("Downloading {:.0}%", f * 100.0),
-            Step::Download(None) => "Downloading…".into(),
-            Step::Verify => "Verifying…".into(),
-            Step::Install => "Installing…".into(),
-            Step::Run => "Running…".into(),
-            Step::Rename => "Taking over names…".into(),
-            Step::Done(_) => "Done ✓".into(),
-            Step::Failed(_) => "Failed".into(),
+            Step::Done(_) | Step::Failed(_) => 1.0,
+            Step::Download(Some(f)) | Step::Run(Doing { fraction: Some(f), .. }) => 0.8 * f,
+            Step::Verify | Step::Install => 0.85,
+            Step::Rename => 0.95,
+            _ => 0.0,
+        }
+    }
+
+    #[cfg(test)]
+    fn words(&self) -> String {
+        self.words_in(I18n::en())
+    }
+
+    fn words_in(&self, t: I18n) -> String {
+        match self {
+            Step::Waiting => t.step_waiting().into(),
+            Step::Download(Some(f)) if *f >= 1.0 => t.progress_downloaded().into(),
+            Step::Download(Some(f)) => t.step_downloading_pct(format!("{:.0}", f * 100.0)),
+            Step::Download(None) => t.step_downloading().into(),
+            Step::Verify => t.progress_verifying().into(),
+            Step::Install => t.progress_installing().into(),
+            Step::Run(Doing { fraction: Some(f), .. }) => t.step_running_pct(format!("{:.0}", f * 100.0)),
+            Step::Run(_) => t.step_running().into(),
+            Step::Rename => t.step_renaming().into(),
+            Step::Done(_) => t.step_done().into(),
+            Step::Failed(_) => t.progress_failed().into(),
         }
     }
 }
@@ -69,6 +99,7 @@ pub(super) struct RunRow {
     pub id: String,
     pub name: String,
     pub step: Step,
+    highest_share: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -94,11 +125,19 @@ impl Run {
                     id: id.clone(),
                     name: name.clone(),
                     step: Step::Waiting,
+                    highest_share: 0.0,
                 })
                 .collect(),
             hidden: false,
             started: Instant::now(),
             summary: None,
+        }
+    }
+
+    pub(super) fn advance(&mut self, row: usize, step: Step) {
+        if let Some(row) = self.rows.get_mut(row) {
+            row.highest_share = row.highest_share.max(step.share());
+            row.step = step;
         }
     }
 
@@ -111,44 +150,43 @@ impl Run {
     }
 
     fn share(&self) -> f32 {
-        let part: f32 = self
-            .rows
-            .iter()
-            .map(|r| match r.step {
-                Step::Done(_) | Step::Failed(_) => 1.0,
-                Step::Download(Some(f)) => 0.8 * f,
-                Step::Verify | Step::Install => 0.85,
-                Step::Rename => 0.95,
-                _ => 0.0,
-            })
-            .sum();
+        let part: f32 = self.rows.iter().map(|r| r.highest_share).sum();
         part / self.rows.len().max(1) as f32
     }
 
+    #[cfg(test)]
     fn title(&self) -> String {
+        self.title_in(I18n::en())
+    }
+
+    fn title_in(&self, t: I18n) -> String {
         let n = self.rows.len();
         let one = (n == 1).then(|| self.rows[0].name.as_str());
         let failed = self.rows.iter().filter(|r| matches!(r.step, Step::Failed(_))).count();
         if self.summary.is_some() {
-            let done = if self.update { "updated" } else { "installed" };
+            let done = if self.update {
+                t.run_state_updated()
+            } else {
+                t.run_state_installed()
+            };
             return match (one, failed) {
-                (Some(name), 0) => format!("{name} is {done}"),
-                (Some(name), _) => format!("{name} was not {done}"),
-                (None, 0) => format!("{n} apps {done}"),
-                (None, f) => format!("{} of {n} {done}", n - f),
+                (Some(name), 0) => t.run_title_done_one(name, done),
+                (Some(name), _) => t.run_title_failed_one(name, done),
+                (None, 0) => t.run_title_done_many(n, done),
+                (None, f) => t.run_title_done_partial(n - f, n, done),
             };
         }
         let verb = if self.update {
-            "Updating"
+            t.run_verb_updating()
         } else if self.replacing {
-            "Replacing"
+            t.run_verb_replacing()
         } else {
-            "Installing"
+            t.run_verb_installing()
         };
         match (one, self.replacing) {
-            (Some(name), _) => format!("{verb} {name}"),
-            (None, true) => format!("{verb} {n} tools"),
-            (None, false) => format!("{verb} {n} apps"),
+            (Some(name), _) => t.run_title_active_one(verb, name),
+            (None, true) => t.run_title_active_tools(verb, n),
+            (None, false) => t.run_title_active_apps(verb, n),
         }
     }
 }
@@ -185,16 +223,17 @@ pub(super) fn bar<'a>(share: f32, girth: f32) -> Element<'a, Message> {
 
 impl Rustyard {
     pub(super) fn run_view<'a>(&'a self, run: &'a Run) -> Element<'a, Message> {
+        let t = self.t();
         let phase = (self.now.saturating_duration_since(run.started).as_secs_f32() / 1.4).fract();
         let n = run.rows.len();
         let over = run.over();
         let finished = run.summary.is_some();
-        let mut head = column![text(run.title()).size(20).font(style::SEMIBOLD)].spacing(12);
+        let mut head = column![text(run.title_in(t)).size(20).font(t.semibold_font())].spacing(12);
         if !finished {
             head = head.push(
                 row![
                     container(bar(run.share(), 6.0)).width(FILL),
-                    muted(format!("{} of {n}", (over + 1).min(n))).size(12),
+                    muted(t, t.run_counter((over + 1).min(n), n)).size(12),
                 ]
                 .spacing(12)
                 .align_y(Alignment::Center),
@@ -207,7 +246,7 @@ impl Rustyard {
                 Step::Failed(_) => Some(Tone::Danger),
                 _ => None,
             };
-            let words = text(r.step.words()).size(12).style(move |t: &Theme| text::Style {
+            let words = t.text(r.step.words_in(t)).size(12).style(move |t: &Theme| text::Style {
                 color: Some(match tone {
                     Some(tone) => style::tone(t, tone),
                     None if r.step == Step::Waiting => style::pending(t),
@@ -216,19 +255,24 @@ impl Rustyard {
             });
             let mut info = column![
                 row![
-                    text(r.name.clone()).size(14).font(style::SEMIBOLD).width(FILL),
-                    words.font(if tone.is_some() { style::SEMIBOLD } else { style::UI })
+                    text(r.name.clone()).size(14).font(t.semibold_font()).width(FILL),
+                    words.font(if tone.is_some() { t.semibold_font() } else { t.ui_font() })
                 ]
                 .spacing(12)
                 .align_y(Alignment::Center)
             ]
             .spacing(6)
             .width(FILL);
+            if let Step::Run(doing) = &r.step
+                && !doing.what.is_empty()
+            {
+                info = info.push(muted(t, clip(&doing.what, 64)).size(12).wrapping(text::Wrapping::None));
+            }
             match &r.step {
-                Step::Download(Some(f)) => info = info.push(bar(*f, 4.0)),
+                Step::Download(Some(f)) | Step::Run(Doing { fraction: Some(f), .. }) => info = info.push(bar(*f, 4.0)),
                 s if s.unknown() => info = info.push(sweep(phase)),
-                Step::Done(Some(why)) => info = info.push(muted(why.clone()).size(12)),
-                Step::Failed(why) => info = info.push(muted(why.clone()).size(12)),
+                Step::Done(Some(why)) => info = info.push(muted(t, why.clone()).size(12)),
+                Step::Failed(why) => info = info.push(muted(t, why.clone()).size(12)),
                 _ => {}
             }
             list = list.push(
@@ -250,21 +294,21 @@ impl Rustyard {
         let mut col = column![head, list].spacing(14);
         if let Some((hint, notes)) = &run.summary {
             if !hint.is_empty() {
-                col = col.push(muted(hint.trim().to_string()).size(13));
+                col = col.push(muted(t, hint.trim().to_string()).size(13));
             }
             for note in notes {
-                col = col.push(text(note.clone()).size(12).style(|t: &Theme| text::Style {
+                col = col.push(t.text(note.clone()).size(12).style(|t: &Theme| text::Style {
                     color: Some(t.palette().warning),
                 }));
             }
         }
         let action = if finished {
-            button(text("Done").size(13))
+            button(t.text(t.common_done()).size(13))
                 .padding([6, 18])
                 .style(style::primary)
                 .on_press(Message::CloseRun)
         } else {
-            button(text("Hide").size(13))
+            button(t.text(t.common_hide()).size(13))
                 .padding([6, 14])
                 .style(style::secondary)
                 .on_press(Message::HideRun)
@@ -296,9 +340,9 @@ mod tests {
     fn several_rows_download_at_once() {
         let apps = ["eza", "bat", "fd", "rg"].map(|a| (a.to_string(), a.to_string()));
         let mut r = Run::new(1, true, false, &apps);
-        r.rows[0].step = Step::Download(Some(0.25));
-        r.rows[1].step = Step::Download(Some(0.5));
-        r.rows[2].step = Step::Download(Some(1.0));
+        r.advance(0, Step::Download(Some(0.25)));
+        r.advance(1, Step::Download(Some(0.5)));
+        r.advance(2, Step::Download(Some(1.0)));
         assert!((r.share() - 0.35).abs() < 0.001, "{}", r.share());
         let words: Vec<String> = r.rows.iter().map(|r| r.step.words()).collect();
         assert_eq!(words, ["Downloading 25%", "Downloading 50%", "Downloaded", "Waiting"]);
@@ -306,8 +350,8 @@ mod tests {
             !r.moving(),
             "a download that waits for its turn does not redraw the window"
         );
-        r.rows[1].step = Step::Failed("no".into());
-        r.rows[2].step = Step::Verify;
+        r.advance(1, Step::Failed("no".into()));
+        r.advance(2, Step::Verify);
         assert_eq!(r.over(), 1);
         assert_eq!(r.title(), "Updating 4 apps");
     }
@@ -325,12 +369,63 @@ mod tests {
     }
 
     #[test]
+    fn a_package_manager_is_followed_while_it_runs() {
+        let step = |p| Step::from_progress(p, &mut None).unwrap();
+        let started = step(Progress::Run("brew upgrade eza".into()));
+        assert!(started.unknown());
+        assert_eq!(started.words(), "Running…");
+
+        let half = step(Progress::Output(rustyard_core::console::Output {
+            step: "Formula eza (0.24.0) Downloading".into(),
+            fraction: Some(0.5),
+            ..Default::default()
+        }));
+        assert!(!half.unknown());
+        assert_eq!(half.words(), "Running 50%");
+        let mut run = Run::new(1, true, false, &[("eza".into(), "eza".into())]);
+        run.advance(0, half);
+        assert!((run.share() - 0.4).abs() < 0.001, "{}", run.share());
+    }
+
+    #[test]
+    fn the_total_never_goes_back() {
+        let running = |fraction| {
+            Step::Run(Doing {
+                fraction,
+                ..Doing::default()
+            })
+        };
+        let apps = [("eza".to_string(), "eza".to_string()), ("bat".into(), "bat".into())];
+        let mut run = Run::new(1, true, false, &apps);
+        let mut shares = Vec::new();
+        for step in [
+            running(None),
+            running(Some(0.75)),
+            running(None),
+            running(Some(0.1)),
+            running(Some(1.0)),
+            Step::Rename,
+            Step::Done(None),
+        ] {
+            run.advance(0, step.clone());
+            assert_eq!(run.rows[0].step, step, "the row itself says what happens now");
+            shares.push((run.share() * 1000.0).round() / 1000.0);
+        }
+        assert_eq!(shares, [0.0, 0.3, 0.3, 0.3, 0.4, 0.475, 0.5]);
+        run.advance(1, running(Some(0.5)));
+        run.advance(1, running(None));
+        assert!((run.share() - 0.7).abs() < 0.001, "{}", run.share());
+        run.advance(2, Step::Done(None));
+        assert!((run.share() - 0.7).abs() < 0.001, "there is no third row");
+    }
+
+    #[test]
     fn the_title_says_how_it_went() {
         let apps = [("eza".to_string(), "eza".to_string()), ("bat".into(), "bat".into())];
         let mut r = Run::new(1, false, true, &apps);
         assert_eq!(r.title(), "Replacing 2 tools");
-        r.rows[0].step = Step::Done(None);
-        r.rows[1].step = Step::Failed("no".into());
+        r.advance(0, Step::Done(None));
+        r.advance(1, Step::Failed("no".into()));
         r.summary = Some((String::new(), Vec::new()));
         assert_eq!(r.title(), "1 of 2 installed");
         assert!(!r.moving());
